@@ -13,18 +13,41 @@
 extern crate alloc;
 
 mod actor;
+mod apic;
 mod arbiter;
 mod boot;
+mod block;
+mod compat;
 mod contract;
 mod domain;
 mod gate;
 mod heap;
 mod identity;
+mod idt;
+mod int_asm;
 mod io;
+mod pic;
+mod pit;
+mod driver_sample;
+mod kpi;
+mod kpi_core;
 mod registry;
+mod runtime;
+mod paging;
+mod paging_core;
+mod spaces;
+mod user;
+mod user_asm;
+mod tss;
+mod tss_core;
+mod vfs_core;
+mod storage;
+mod elf_core;
+mod syscalls;
 mod trace;
 
 use core::panic::PanicInfo;
+extern "C" { fn actor_thunk(); }
 
 use arbiter::Arbiter;
 use contract::{Class, Device, Event, Grant, Handle, Port, Posting, PowerState, Vow};
@@ -37,10 +60,14 @@ use trace::{Origin, Trace};
 pub extern "C" fn rust_main(magic: u64, info_ptr: u64) -> ! {
     io::console_init();
     banner(magic, info_ptr);
-    self_check();
-    println!();
-    println!("[idle]  kernel parked. hlt.");
-    halt()
+    let arbiter = self_check();
+    #[cfg(feature = "user_demo")]
+    {
+        let _ = arbiter;
+        user::demo();
+    }
+    #[cfg(not(feature = "user_demo"))]
+    start_preemption(arbiter)
 }
 
 fn banner(magic: u64, info_ptr: u64) {
@@ -57,7 +84,7 @@ fn banner(magic: u64, info_ptr: u64) {
 /// A real boot self-check.  Nothing here is a stub: the arbiter schedules,
 /// the gate validates, the registry walks its power plane and the trace ring
 /// records every step.  The serial line is the observability surface.
-fn self_check() {
+fn self_check() -> Arbiter {
     let mut arbiter = Arbiter::new();
     let mut domains = DomainTree::new();
     let mut registry = Registry::new();
@@ -172,6 +199,79 @@ fn self_check() {
     println!("[power]  sleep(nic) = {}; transitions = {}; awake_in_power_plane = {}",
         slept, registry.transitions, registry.count_in_plane(Plane::Power, PowerState::Awake));
 
+    // ---- compatibility layer: two foreign ABIs, one gate ----
+    let foreign = gate::dispatch(
+        Invoke::new(Op::ViaAbi, compat::Abi::SysV as u8 as u64, 157, 1),
+        &mut arbiter, &domains, &mut registry,
+    );
+    let mach = gate::dispatch(
+        Invoke::new(Op::ViaAbi, compat::Abi::Mach as u8 as u64, 0x1000_0001, 1),
+        &mut arbiter, &domains, &mut registry,
+    );
+    let rejected = gate::dispatch(
+        Invoke::new(Op::ViaAbi, compat::Abi::SysV as u8 as u64, 9999, 0),
+        &mut arbiter, &domains, &mut registry,
+    );
+    println!("[abi]   sysv(prctl)={:?} mach(readclass)={:?} unknown={:?}",
+        foreign.status, mach.status, rejected.status);
+    trace.push(Origin::Gate, 0x31, foreign.value, Class::Standard);
+
+    // ---- externally-authored driver over the internal API surface ----
+    // Firmware-equivalent setup: put the expected ID in the MMIO register
+    // block, exactly as device discovery would before a driver probes it.
+    let mmio = driver_sample::MMIO_BASE as usize;
+    kpi::writel(mmio + 0x00, 0x4D41_4C55);
+    kpi::writel(mmio + 0x08, 0);
+
+    let mut card = driver_sample::Device::probe();
+    println!("[kpi]   probe={} irq_claim={} map={:#x}",
+        card.is_some(), kpi::irq_active_count(),
+        kpi::ioremap(driver_sample::MMIO_BASE, driver_sample::MMIO_SIZE).unwrap_or(0));
+    if let Some(ref mut dev) = card {
+        let delivered = dev.poke();
+        println!("[kpi]   poke={} driver_handler_calls={} irq_deliveries={} status={:#x}",
+            delivered, driver_sample::handler_calls(),
+            kpi::irq_deliveries(driver_sample::IRQ_VECTOR), dev.status());
+        let (reg, rel, rej, _tot) = kpi::irq_stats();
+        println!("[kpi]   register={} release={} reject={} alloc_fail={}",
+            reg, rel, rej, kpi::allocation_failures());
+    }
+    if let Some(dev) = card {
+        dev.teardown();
+    }
+    println!("[kpi]   irq_active_after_teardown={}", kpi::irq_active_count());
+    trace.push(Origin::Gate, 0x32, kpi::irq_deliveries(driver_sample::IRQ_VECTOR) as u64, Class::Standard);
+
+    // ---- storage stack: namespace -> checksummed block device ----
+    let store = unsafe { &mut *core::ptr::addr_of_mut!(storage::STORE) };
+    let cfg = store.create(vfs_core::ROOT, b"config", vfs_core::READ | vfs_core::WRITE, vfs_core::ALL).unwrap();
+    let wrote = store.write(cfg, b"mode=interactive", vfs_core::ALL);
+    let mut buf = [0u8; 32];
+    let got = store.read(cfg, &mut buf, vfs_core::ALL).unwrap_or(0);
+    let denied = store.write(cfg, b"x", vfs_core::READ).is_err();
+    let resolved = store.vfs.resolve(b"/config", vfs_core::ALL).unwrap();
+    println!("[vfs]   create={} write={:?} read={} bytes='{}' denied_write={} resolve={} blocks={}",
+        cfg, wrote, got, core::str::from_utf8(&buf[..got]).unwrap_or("?"),
+        denied, resolved, store.submitted());
+    // Media corruption must be detected, never served upward — then repair
+    // the sector so a later user process can read the file normally.
+    store.disk.corrupt(cfg as usize + 1, 0);
+    let corrupt_read = store.read(cfg, &mut buf, vfs_core::ALL).is_err();
+    println!("[vfs]   corruption detected={} count={}", corrupt_read, store.corruptions());
+    let _ = store.write(cfg, b"mode=interactive", vfs_core::ALL); // scrub/repair
+    #[cfg(feature = "shell_demo")]
+    {
+        // The shell's demo filesystem: a readable greeting and version file.
+        let readme = store.create(vfs_core::ROOT, b"README",
+            vfs_core::READ | vfs_core::WRITE, vfs_core::ALL).unwrap();
+        let _ = store.write(readme, b"Malus 0.1.0 - standalone Rust kernel", vfs_core::ALL);
+        let ver = store.create(vfs_core::ROOT, b"version",
+            vfs_core::READ | vfs_core::WRITE, vfs_core::ALL).unwrap();
+        let _ = store.write(ver, b"0.1.0-fuji", vfs_core::ALL);
+        println!("[vfs]   shell filesystem: /config /README /version");
+    }
+    trace.push(Origin::Port, 0x41, got as u64, Class::Standard);
+
     // ---- unified trace ----
     println!("[trace]  {} records ({} total):", trace.len(), trace.total);
     for i in 0..trace.len() {
@@ -194,9 +294,52 @@ fn self_check() {
         &mut arbiter, &domains, &mut registry,
     );
     assert_eq!(bypass.status, Status::Denied, "domain ceiling must not be caller-controlled");
+    assert_eq!(driver_sample::handler_calls(), 1, "external driver handler must run once");
+    assert_eq!(kpi::irq_active_count(), 0, "teardown must release every IRQ");
+    assert_eq!(kpi::irq_deliveries(driver_sample::IRQ_VECTOR), 1);
+    assert_eq!(store.vfs.denials(), 1, "the unauthorised write must be refused exactly once");
+    assert_eq!(store.corruptions(), 1, "media corruption must be detected once");
     assert_eq!(gate::dispatch(Invoke::new(Op::Identity, 0, 0, 0), &mut arbiter, &domains, &mut registry).value,
         identity::VERSION_CODE);
     println!("[check]  all contract assertions passed (incl. ceiling bypass)");
+    arbiter
+}
+
+/// Hand the CPU to the preemptive runtime.  Everything before this point is
+/// single-threaded setup; after it, the arbiter owns the machine.
+fn start_preemption(arbiter: Arbiter) -> ! {
+    println!();
+    println!("[sched]  installing IDT + periodic timer...");
+    unsafe {
+        idt::init();
+        pic::init();
+        pit::start();
+        println!("[sched]  pit channel0 armed, irq0 -> vector {:#04x}", idt::TIMER_VECTOR);
+    }
+
+    runtime::Runtime::install(arbiter);
+    // Reset virtual runtimes: the self-check already charged twelve slices,
+    // which would bias the real schedule before it begins.
+    {
+        let rt = runtime::Runtime::get();
+        for slot in rt.arbiter.snapshot_mut().iter_mut().flatten() {
+            slot.vruntime = 0;
+            slot.state = actor::ActorState::Ready;
+        }
+    }
+
+    for id in [1u32, 2, 3] {
+        runtime::Runtime::prepare(id, actor_thunk as usize as u64);
+    }
+    runtime::Runtime::get().current = Some(1);
+
+    println!("[sched]  preemptive loop started: vector={:#04x}", idt::TIMER_VECTOR);
+
+    // No `sti` here on purpose.  `Runtime::enter` jumps through `iretq`,
+    // which restores the synthetic RFLAGS (IF=1) atomically with the stack
+    // switch.  Enabling interrupts one instruction earlier would let the
+    // timer fire before the first context is live, corrupting that stack.
+    runtime::Runtime::enter(1)
 }
 
 #[inline(always)]

@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: MIT
+//! # User-mode assembly surface
+//!
+//! The two instructions that cross the privilege boundary, written once in
+//! assembly: `user_jump` enters ring 3 through `iretq` (which, unlike a
+//! same-privilege return, *does* switch to the ring-3 stack from the frame),
+//! and `syscall_entry` is the kernel half of the `syscall` instruction.
+
+core::arch::global_asm!(
+    r#"
+    .section .text, "ax"
+    .align 16
+
+    /* ---- enter ring 3 ----
+     * rdi = address of a UserFrame (RIP, CS, RFLAGS, RSP, SS).
+     * iretq with CS RPL=3 crosses privilege: CPU pops RIP/CS/RFLAGS/RSP/SS
+     * and switches to the user stack.  No return: the user program owns the
+     * CPU until it issues syscall or faults. */
+    .global user_jump
+user_jump:
+    movq %rdi, %rsp
+    xorq %rbp, %rbp
+    iretq
+
+    /* ---- syscall entry from ring 3 ----
+     * `syscall` saved the return RIP in RCX and RFLAGS in R11, and loaded
+     * CS/SS from the STAR MSR.  We switch to a per-CPU kernel stack, save the
+     * user image, then call Rust.  On return sysretq goes back to ring 3. */
+    .global syscall_entry
+syscall_entry:
+    swapgs                         /* kernel GS base holds our TCB */
+    movq %rsp, %gs:0               /* stash user rsp in TCB slot 0 */
+    movq %gs:8, %rsp               /* load kernel stack top */
+
+    /* SysV-ish frame.  Offsets from frame base:
+     *   0:rax  1:rdi  2:rsi  3:rdx  4:rcx(user rip)
+     *   5:r11(user rflags)  6:rbx  7:rbp  8:r12..15 */
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %rbp
+    pushq %rbx
+    pushq %r11                     /* user rflags */
+    pushq %rcx                     /* user rip */
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %rax                     /* opcode */
+
+    movq %rsp, %rdi                /* frame base for Rust */
+    call syscall_dispatch
+    movq %rax, (%rsp)              /* return value -> user rax slot */
+
+    popq %rax
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx                      /* user rip -> RCX for sysretq */
+    popq %r11                      /* user rflags -> R11 */
+    popq %rbx
+    popq %rbp
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    movq %gs:0, %rsp               /* restore user rsp */
+    swapgs
+    sysretq
+
+    /* ---- the user program's machine code ----
+     * Copied into the user code page at setup.  It lives in kernel .text here
+     * only as a byte template; it executes from the low user mapping.  The
+     * program proves ring-3 execution by issuing syscalls with a marker in
+     * RDI and re-entering with a fresh marker each time.  RAX = opcode 2 is
+     * the Gate Identity operation (returns the version code). */
+    .align 16
+    .global user_program
+    .type user_program, @function
+user_program:
+    movq $0x1111, %rdi
+    movq $2, %rax                  /* Identity */
+    syscall
+    movq $0x2222, %rdi
+    movq $2, %rax
+    syscall
+    movq $0x3333, %rdi
+    movq $2, %rax
+    syscall
+    movq $0, %rax                  /* opcode 0: exit -> kernel halts */
+    syscall
+1:  hlt                            /* unreachable: exit halts in kernel */
+    jmp 1b
+    .size user_program, .-user_program
+
+    /* ---- user program length marker ---- */
+    .global user_program_end
+user_program_end:
+
+    /* ---- libc-equivalent user program: open/read/write/exit ----
+     * This is what a C runtime would emit for fopen/fread/write.  Every
+     * call is a plain syscall with the shared ABI; the kernel supplies the
+     * authority, never the program.  RIP-relative addressing keeps all data
+     * inside the user page after the ELF loader copies it there. */
+    .align 16
+    .global user_syscall_program
+    .type user_syscall_program, @function
+user_syscall_program:
+    leaq user_path(%rip), %rdi
+    xorl %esi, %esi
+    movl $3, %eax                  /* OP_OPEN */
+    syscall
+    movq %rax, %r12
+    movq %r12, %rdi
+    leaq user_buf(%rip), %rsi
+    movl $32, %edx
+    movl $4, %eax                  /* OP_READ */
+    syscall
+    movq %rax, %r13
+    movl $1, %edi                  /* stdout */
+    leaq user_buf(%rip), %rsi
+    movq %r13, %rdx
+    movl $1, %eax                  /* OP_WRITE */
+    syscall
+    xorl %eax, %eax                /* OP_EXIT */
+    syscall
+1:  hlt
+    jmp 1b
+user_path:
+    .asciz "/config"
+user_buf:
+    .skip 32
+    .size user_syscall_program, .-user_syscall_program
+    .global user_syscall_program_end
+user_syscall_program_end:
+
+    /* ---- second process: distinct syscall markers ---- */
+    .align 16
+    .global user_program_b
+    .type user_program_b, @function
+user_program_b:
+    movq $0xAAAA, %rdi
+    movq $2, %rax
+    syscall
+    movq $0xBBBB, %rdi
+    movq $2, %rax
+    syscall
+    movq $0, %rax                  /* exit */
+    syscall
+1:  hlt
+    jmp 1b
+    .size user_program_b, .-user_program_b
+    .global user_program_b_end
+user_program_b_end:
+
+    /* ---- deliberate violation: read kernel memory from ring 3 ----
+     * The kernel's huge page is supervisor-only; this must raise #PF that
+     * reaches the kernel fault handler instead of double-faulting. */
+    .align 16
+    .global user_violation
+    .type user_violation, @function
+user_violation:
+    movq 0x200000, %rax        /* kernel .text address, U/S=0 */
+1:  jmp 1b
+    .size user_violation, .-user_violation
+    .global user_violation_end
+user_violation_end:
+
+    /* ---- interactive shell: the "complete system" user program ----
+     * Reads COM1 one byte at a time through OP_GETC (non-blocking poll),
+     * edits a line, and dispatches commands through the same syscall ABI.
+     * All strings and buffers live in the user page; no kernel pointer is
+     * ever dereferenced directly. */
+    .align 16
+    .global user_shell
+    .type user_shell, @function
+user_shell:
+    leaq sh_banner(%rip), %rsi
+    movl $sh_banner_len, %edx
+    call sh_puts
+
+sh_prompt:
+    leaq sh_ps1(%rip), %rsi
+    movl $sh_ps1_len, %edx
+    call sh_puts
+    xorl %r12d, %r12d             /* line length */
+
+sh_read:
+    movl $6, %eax                 /* OP_GETC */
+    syscall
+    testb %al, %al
+    jz sh_read                    /* no byte: poll again */
+    cmpb $0x0D, %al
+    je sh_execute
+    cmpb $0x0A, %al
+    je sh_execute
+    cmpb $0x08, %al
+    je sh_backspace
+    cmpb $0x7F, %al
+    je sh_backspace
+    cmpl $254, %r12d
+    jge sh_prompt
+    leaq sh_line(%rip), %r13
+    movb %al, (%r13,%r12)
+    movb %al, sh_echo(%rip)
+    leaq sh_echo(%rip), %rsi
+    movl $1, %edx
+    call sh_puts
+    incl %r12d
+    jmp sh_read
+
+sh_backspace:
+    testl %r12d, %r12d
+    jz sh_read
+    decl %r12d
+    leaq sh_bs(%rip), %rsi
+    movl $sh_bs_len, %edx
+    call sh_puts
+    jmp sh_read
+
+sh_execute:
+    leaq sh_line(%rip), %r13
+    movb $0, (%r13,%r12)
+    xorl %r14d, %r14d             /* scan for first space */
+sh_find_space:
+    cmpl %r12d, %r14d
+    jge sh_no_space
+    cmpb $' ', (%r13,%r14)
+    je sh_got_space
+    incl %r14d
+    jmp sh_find_space
+sh_got_space:
+    movb $0, (%r13,%r14)
+    leaq 1(%r13,%r14), %r15       /* r15 = argument string */
+    jmp sh_dispatch
+sh_no_space:
+    leaq (%r13,%r12), %r15
+sh_dispatch:
+    movq %r13, %rdi
+    leaq sh_cmd_help(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_help
+    movq %r13, %rdi
+    leaq sh_cmd_echo(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_echo
+    movq %r13, %rdi
+    leaq sh_cmd_cat(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_cat
+    movq %r13, %rdi
+    leaq sh_cmd_ls(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_ls
+    movq %r13, %rdi
+    leaq sh_cmd_ver(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_ver
+    movq %r13, %rdi
+    leaq sh_cmd_up(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_up
+    movq %r13, %rdi
+    leaq sh_cmd_clear(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_clear
+    movq %r13, %rdi
+    leaq sh_cmd_exit(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_exit
+    leaq sh_unknown(%rip), %rsi
+    movl $sh_unknown_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_help:
+    leaq sh_help(%rip), %rsi
+    movl $sh_help_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_echo:
+    movq %r15, %rdi
+    call sh_strlen
+    movq %rax, %rdx
+    movq %r15, %rsi
+    call sh_puts
+    leaq sh_nl(%rip), %rsi
+    movl $1, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_cat:
+    movq %r15, %rdi               /* path */
+    movl $3, %eax                 /* OP_OPEN */
+    syscall
+    cmpq $-1, %rax
+    je sh_cat_bad
+    movq %rax, %r12               /* fd */
+    movq %r12, %rdi
+    leaq sh_scratch(%rip), %rsi
+    movl $511, %edx
+    movl $4, %eax                 /* OP_READ */
+    syscall
+    cmpq $-1, %rax
+    je sh_cat_bad
+    movq %rax, %rdx
+    leaq sh_scratch(%rip), %rsi
+    call sh_puts
+    leaq sh_nl(%rip), %rsi
+    movl $1, %edx
+    call sh_puts
+    movq %r12, %rdi
+    movl $5, %eax                 /* OP_CLOSE */
+    syscall
+    jmp sh_prompt
+sh_cat_bad:
+    leaq sh_nofile(%rip), %rsi
+    movl $sh_nofile_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_ls:
+    leaq sh_root(%rip), %rdi
+    leaq sh_scratch(%rip), %rsi
+    movl $511, %edx
+    movl $7, %eax                 /* OP_READDIR */
+    syscall
+    movq %rax, %rdx
+    leaq sh_scratch(%rip), %rsi
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_ver:
+    movl $2, %eax                 /* OP_IDENTITY */
+    syscall
+    call sh_putnum
+    jmp sh_prompt
+
+sh_do_up:
+    movl $8, %eax                 /* OP_UPTIME */
+    syscall
+    call sh_putnum
+    jmp sh_prompt
+
+sh_do_clear:
+    xorl %r14d, %r14d
+sh_clear_loop:
+    leaq sh_nl(%rip), %rsi
+    movl $1, %edx
+    call sh_puts
+    incl %r14d
+    cmpl $24, %r14d
+    jl sh_clear_loop
+    jmp sh_prompt
+
+sh_do_exit:
+    xorl %eax, %eax               /* OP_EXIT */
+    syscall
+1:  hlt
+    jmp 1b
+
+/* rsi = string, rdx = length; fd 1 is stdout. */
+sh_puts:
+    movl $1, %edi
+    movl $1, %eax
+    syscall
+    ret
+
+/* rdi = string -> rax = length. */
+sh_strlen:
+    pushq %rdi
+    xorl %eax, %eax
+1:  cmpb $0, (%rdi,%rax)
+    je 2f
+    incq %rax
+    jmp 1b
+2:  popq %rdi
+    ret
+
+/* rdi = a, rsi = b -> rax = 1 if equal. */
+sh_streq:
+    pushq %rdi
+    pushq %rsi
+1:  movb (%rdi), %al
+    cmpb %al, (%rsi)
+    jne 2f
+    testb %al, %al
+    jz 3f
+    incq %rdi
+    incq %rsi
+    jmp 1b
+2:  xorl %eax, %eax
+    jmp 4f
+3:  movl $1, %eax
+4:  popq %rsi
+    popq %rdi
+    ret
+
+/* rax = number; prints decimal + newline. */
+sh_putnum:
+    leaq sh_num(%rip), %rdi
+    addq $20, %rdi
+    movl $10, %r10d
+    xorl %r11d, %r11d
+1:  xorl %edx, %edx
+    divq %r10
+    addb $'0', %dl
+    decq %rdi
+    movb %dl, (%rdi)
+    incq %r11
+    testq %rax, %rax
+    jnz 1b
+    movq %rdi, %rsi
+    movq %r11, %rdx
+    call sh_puts
+    leaq sh_nl(%rip), %rsi
+    movl $1, %edx
+    call sh_puts
+    ret
+
+    /* data lives inside the copied image: the end marker must come after
+     * every string and buffer, otherwise RIP-relative string fetches land
+     * on uninitialised user memory. */
+    .align 16
+sh_line:    .skip 256
+sh_scratch: .skip 512
+sh_num:     .skip 20
+sh_echo:    .byte 0
+sh_nl:      .byte 0x0A
+sh_bs:      .ascii "\b \b"
+    .equ sh_bs_len, 3
+sh_root:    .asciz "/"
+sh_cmd_help:  .asciz "help"
+sh_cmd_echo:  .asciz "echo"
+sh_cmd_cat:   .asciz "cat"
+sh_cmd_ls:    .asciz "ls"
+sh_cmd_ver:   .asciz "version"
+sh_cmd_up:    .asciz "uptime"
+sh_cmd_clear: .asciz "clear"
+sh_cmd_exit:  .asciz "exit"
+sh_banner: .ascii "\nMalus shell 0.1 — type help\n"
+    .equ sh_banner_len, . - sh_banner
+sh_ps1:    .ascii "malus> "
+    .equ sh_ps1_len, . - sh_ps1
+sh_help:   .ascii "help    this list\necho    print arguments\ncat     show a file (cat /config)\nls      list root directory\nversion print ABI version\nuptime  scheduler ticks\nclear   clear screen\nexit    stop the system\n"
+    .equ sh_help_len, . - sh_help
+sh_unknown: .ascii "unknown command\n"
+    .equ sh_unknown_len, . - sh_unknown
+sh_nofile:  .ascii "cat: cannot open\n"
+    .equ sh_nofile_len, . - sh_nofile
+    .global user_shell_end
+user_shell_end:
+"#,
+    options(att_syntax),
+);

@@ -1,0 +1,105 @@
+[tools]
+rust = "nightly"
+
+[tasks.build]
+description = "Build the kernel ELF"
+run = "cargo build"
+
+[tasks.build-user]
+description = "Build the ring-3 user-mode demo variant"
+run = "CARGO_TARGET_DIR=target-user cargo build --features user_demo"
+
+[tasks.run-user]
+description = "Boot the ring-3 demo: iretq entry, syscall round-trips, exit"
+depends = ["build-user"]
+run = """
+rm -f /tmp/malus-user.txt
+timeout 12 qemu-system-x86_64 -m 128M -display none \
+  -serial file:/tmp/malus-user.txt -no-reboot \
+  -kernel target-user/x86_64-malus/debug/malus >/dev/null 2>&1 || true
+cat /tmp/malus-user.txt
+"""
+
+[tasks.build-space]
+description = "Build the per-process CR3 demo variant"
+run = "CARGO_TARGET_DIR=target-space cargo build --features space_demo"
+
+[tasks.run-space]
+description = "Boot two isolated user processes and switch CR3 between them"
+depends = ["build-space"]
+run = """
+rm -f /tmp/malus-space.txt
+timeout 12 qemu-system-x86_64 -m 128M -display none \
+  -serial file:/tmp/malus-space.txt -no-reboot \
+  -kernel target-space/x86_64-malus/debug/malus >/dev/null 2>&1 || true
+cat /tmp/malus-space.txt
+"""
+
+[tasks.build-shell]
+description = "Build the interactive shell variant"
+run = "CARGO_TARGET_DIR=target-shell cargo build --features shell_demo"
+
+[tasks.run-shell]
+description = "Boot the interactive shell (pipe commands into serial)"
+depends = ["build-shell"]
+run = "qemu-system-x86_64 -m 128M -display none -no-reboot -serial stdio -kernel target-shell/x86_64-malus/debug/malus"
+
+[tasks.build-iso]
+description = "Build a bootable malus.iso with our own stage-1 bootloader"
+run = "./tools/boot/build_iso.sh"
+
+[tasks.run-iso]
+description = "Boot the ISO in QEMU (El Torito path, same as real hardware)"
+depends = ["build-iso"]
+run = "timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot -cdrom malus.iso -serial stdio"
+
+[tasks.run]
+description = "Boot the kernel and stream its serial transcript"
+depends = ["build"]
+run = """
+rm -f /tmp/malus-serial.txt
+timeout 12 qemu-system-x86_64 -m 128M -display none \
+  -serial file:/tmp/malus-serial.txt -no-reboot \
+  -kernel target/x86_64-malus/debug/malus >/dev/null 2>&1 || true
+cat /tmp/malus-serial.txt
+"""
+
+[tasks.test]
+description = "Run the contract and core integration suites on the host"
+run = """
+rustc --test --edition 2021 src/contract/mod.rs -o /tmp/malus-contract-test
+/tmp/malus-contract-test --test-threads=1
+rustc --test --edition 2021 src/paging_core.rs -o /tmp/malus-paging-test
+/tmp/malus-paging-test --test-threads=1
+rustc --test --edition 2021 src/tss_core.rs -o /tmp/malus-tss-test
+/tmp/malus-tss-test --test-threads=1
+rustc --test --edition 2021 src/vfs_core.rs -o /tmp/malus-vfs-test
+/tmp/malus-vfs-test --test-threads=1
+rustc --test --edition 2021 src/block.rs -o /tmp/malus-block-test
+/tmp/malus-block-test --test-threads=1
+rustc --test --edition 2021 src/elf_core.rs -o /tmp/malus-elf-test
+/tmp/malus-elf-test --test-threads=1
+rustc --test --edition 2021 src/syscalls.rs -o /tmp/malus-sys-test
+/tmp/malus-sys-test --test-threads=1
+rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
+/tmp/malus-core-test --test-threads=1
+"""
+
+[tasks.check]
+description = "Verify naming invariants and that the kernel builds"
+run = """
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=.git; then
+  echo 'FAIL: foreign name found'; exit 1
+else
+  echo 'PASS: tree is clean'
+fi
+cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
+"""
+
+[tasks.clean]
+description = "Remove build output"
+run = "cargo clean && rm -rf target-user target-space target-fault && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt"
+
+[tasks.all]
+description = "Check, test and boot"
+depends = ["check", "test", "run"]

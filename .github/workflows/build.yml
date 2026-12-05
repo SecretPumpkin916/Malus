@@ -1,0 +1,61 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-uefi
+      - name: Install host tooling
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld qemu-system-x86 python3-pip
+          python3 -m pip install --user pycdlib
+      - name: Host contract tests
+        run: |
+          set -e
+          for f in src/contract/mod.rs src/kpi_core.rs src/paging_core.rs \
+                   src/tss_core.rs src/vfs_core.rs src/block.rs \
+                   src/elf_core.rs src/syscalls.rs tests/kernel_core.rs; do
+            rustc --test --edition 2021 "$f" -o /tmp/malus-test
+            /tmp/malus-test --test-threads=1
+          done
+      - name: Build all kernel variants
+        run: |
+          set -e
+          cargo build
+          CARGO_TARGET_DIR=target-user cargo build --features user_demo
+          CARGO_TARGET_DIR=target-space cargo build --features space_demo
+          CARGO_TARGET_DIR=target-elf cargo build --features elf_demo
+          CARGO_TARGET_DIR=target-shell cargo build --features shell_demo
+      - name: BIOS boot smoke test
+        run: |
+          rm -f /tmp/malus-serial.txt
+          timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot \
+            -serial file:/tmp/malus-serial.txt \
+            -kernel target/x86_64-malus/debug/malus >/dev/null 2>&1 || true
+          grep -q "all contract assertions passed" /tmp/malus-serial.txt
+          if grep -q '\[fault\]' /tmp/malus-serial.txt; then
+            echo "kernel reported a fault"; exit 1
+          fi
+      - name: Build dual-boot images
+        run: ./tools/boot/build_iso.sh
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: malus-images
+          path: |
+            malus.iso
+            malus-uefi.img
+          if-no-files-found: error

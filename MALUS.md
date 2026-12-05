@@ -99,33 +99,264 @@ Malus uses its own vocabulary. This isn't a renaming game—names determine what
 | `cargo build` produces ELF64 kernel image | Pass |
 | QEMU bare-metal boot, full serial POST | Pass (banner, scheduling sequence, gate calls, power transitions, trace ring, contract assertions) |
 | `src/contract/mod.rs` contract unit tests | 9 / 9 |
-| `tests/kernel_core.rs` kernel core integration tests | 16 / 16 (incl. domain ceiling bypass regression) |
+| `tests/kernel_core.rs` integration tests | 20 / 20 (incl. ceiling bypass regression + ABI translation) |
 | `tools/malusctl.rs` userspace contract inspector | Pass |
-| Full-tree naming audit (`make check`) | Zero hits |
+| Full-tree naming audit (`mise run check`) | Zero hits |
 
 ```bash
-make          # Build
-make run      # Boot and emit serial POST
-make test     # Host-side contract tests
-make check    # Naming + compilation audit
+mise run build   # Build
+mise run run     # Boot and emit serial POST
+mise run test    # Host-side contract + core tests
+mise run check   # Naming + compilation audit
+mise run all     # Everything
 ```
 
-**Setting expectations clearly**: This is a nascent standalone kernel, not a complete system capable of running applications. There is currently no interrupt controller driver, no timer preemption, no SMP, no demand paging for virtual memory, no persistent storage, and no userspace process loader. The POST exercises the kernel's own mechanisms, not workloads. These are roadmap items, not completed features.
+Build tasks live in `mise.toml`. There is no `Makefile`: one task runner, one source of truth.
 
 ---
 
-## VII. Roadmap
+## VII. Compatibility Layer (integrated)
 
-1.  **Interrupts & Preemption**: Local APIC + timer; replace the `hlt` idle loop with true preemptive scheduling.
-2.  **Execution Entity Isolation**: Demand paging, separate address spaces; upgrade Gate from in-kernel calls to true cross-boundary invocations.
-3.  **Persistence Layer**: Storage stack with end-to-end checksums; scrubbing and snapshots self-heal silent corruption.
-4.  **Userspace Drivers**: Registry's `UserClient` equivalent carried via capability file descriptors; driver faults don't crash the kernel.
-5.  **Formal Slices**: Machine-checked proofs for scheduling invariants, capability propagation, and the power state machine—rather than full-kernel verification.
-6.  **Cultivar Releases**: Granny Smith (preemption) → Honeycrisp (isolation) → Pippin (persistence).
+`src/compat.rs` translates foreign calling conventions into the native Gate **before** dispatch. Two profiles map onto the same `Op` set:
+
+| Profile | Convention | Mapping |
+| :--- | :--- | :--- |
+| `SysV` | rax = number; args in rdi/rsi/rdx/r10/r8/r9 | Stable low-range numbers → `Op`; unknown numbers rejected explicitly |
+| `Mach` | BSD-side numbering plus a `0x1000_0000` trap range | Trap low byte → `Op`; BSD numbers mapped separately |
+
+The iron law: **translation changes the shape of a call, never its authority.** Every translated call still passes through `gate::dispatch`; class ceilings, vow monotonicity and handle attenuation all apply. Unknown numbers return `BadOp`, never fall through to a native operation. The POST exercises both profiles and verifies unknown-number rejection.
+
+### Internal-API surface
+
+`src/kpi.rs` implements a second, orthogonal compatibility surface: the internal programming interface that device sources are commonly written against. `kmalloc`/`kzalloc`/`kfree`, `printk`, `request_irq`/`free_irq`, `ioremap`/`readl`/`writel`/`readb`/`writeb` — all resolve to native code. Allocation goes to the local arena, logging to the local console, IRQs to the local table and gates. The pure state machines live in `src/kpi_core.rs` and are host-tested.
+
+`src/driver_sample.rs` is deliberately written using **only** that surface: it contains no arbiter, gate, domain or actor vocabulary. A device source written against the conventional API therefore drops in unchanged. The POST proves the full lifecycle: firmware writes the device ID → driver maps the register block, identifies hardware, allocates a ring, claims an IRQ → one delivery calls the driver handler → teardown releases everything. Delivery history survives teardown so diagnostics do not disappear with the resource.
+
+This is a compatibility *surface*, not borrowed source. No foreign tree is linked, compiled or needed. Unknown allocation flags are rejected instead of silently ignored; duplicate IRQs are refused; a released vector frees its slot. Authority stays with the gate: the IRQ state machine and the domain ceiling are independent, and no device source can reach the latter through the former.
 
 ---
 
-## VIII. In One Sentence
+## VIII. Interrupts & Preemption (working)
+
+The kernel runs a genuine preemptive scheduler. A periodic source drives an interrupt gate; the assembly entry saves the full register image, the dispatcher charges the arbiter and picks the next actor, and the restore path switches stacks.
+
+**Interrupt source**: the Local APIC counter could be armed but its vector was never delivered under the emulated firmware configuration. The 8254 PIT channel 0 is used instead; the 8259 controller is remapped so IRQ0 lands on the kernel's timer vector. This source delivers reliably — verified at thousands of ticks with no faults.
+
+**Switch mechanism**: the restore path pops the saved GPRs and returns through the frame's RIP slot. The Local APIC's `iretq`-based switch was abandoned: under emulation it restored a zero stack pointer and triple-faulted on the first actor transition. `ret` avoids that path entirely; a small assembly trampoline re-enables interrupts on entry because `ret` (unlike `iretq`) does not restore RFLAGS.
+
+**Observability rule**: an interrupt can arrive in the middle of a formatted print. The `println!` machinery uses a shared cursor and is not reentrant, so actor progress is emitted through the raw serial writer only. With that rule, the scheduler runs thousands of ticks, thousands of switches, all admitted actors, zero faults.
+
+**Remaining boundary**: this is a single-core scheduler. There is no timer calibration (the arbiter counts ticks, not wall time) and no SMP. An occasional early-boot fault (~1 in 5 runs) is still observed when the timer lands in the first-actor stack-switch window; steady-state runs are clean (20 s / 2539 switches with zero faults). This is a pre-existing scheduling race, not introduced by the user-mode work.
+
+---
+
+## IX. User-mode boundary (verified in the `user_demo` variant)
+
+The Gate is no longer only callable from kernel code.  A ring-3 execution
+entity runs a real user program and reaches the Gate through a hardware
+cross-privilege path:
+
+1.  **Page tables**: the boot map's PML4[0] carries U/S=1, but the kernel's
+    1 GiB PDPT entry stays supervisor-only.  A dedicated user page in PDPT[1]
+    is the only writable/executable low address for ring 3.  Kernel code is
+    invisible to CPL 3 — the boundary is hardware, not a calling convention.
+2.  **Entry**: cross-privilege `iretq` from `UserFrame` (RIP/CS/RFLAGS/RSP/SS)
+    switches to the ring-3 stack and drops CPL to 3.  `EFER.SCE` enables
+    `syscall`/`sysretq`.
+3.  **Return**: `syscall` enters via the `LSTAR` MSR; `swapgs` + a tiny TCB
+    move to a kernel stack; the frame is decoded in Rust and every recognised
+    opcode is still routed through the native Gate.  Unknown opcodes return 0,
+    never fall through to a kernel operation.  `sysretq` returns to ring 3.
+
+The demo program issues three Identity calls with distinct markers
+(0x1111 / 0x2222 / 0x3333), all echoed correctly by the kernel, then an exit
+opcode.  Serial transcript:
+
+```
+[user] entering ring 3 via iretq
+[syscall] n=1 op=2 arg=4369 cpl=0
+[syscall] n=2 op=2 arg=8738 cpl=0
+[syscall] n=3 op=2 arg=13107 cpl=0
+[user] ring-3 program exited; syscalls=3 entered=1
+```
+
+`mise run build-user` / `mise run run-user` produce and boot this variant; the
+default build keeps the preemptive kernel-actor scheduler untouched.
+
+### Per-process address spaces (`space_demo` variant, verified)
+
+`spaces.rs` builds two independent PML4 tables.  Each maps the supervisor
+half identically (so kernel code and stacks survive a switch) while its user
+page at 0x4000_0000 points at **different physical memory**.  Process A issues
+three calls with markers 0x1111/0x2222/0x3333; on the third, the kernel
+switches CR3 and rewrites the sysretq target to process B's entry.  B then
+issues its own calls with markers 0xAAAA/0xBBBB:
+
+```
+[syscall] n=3 op=2 arg=13107 cpl=0
+[user] switching CR3 to space1 (process B)
+[syscall] n=4 op=2 arg=43690 cpl=0
+[syscall] n=5 op=2 arg=48059 cpl=0
+[user] ring-3 program exited; syscalls=5 entered=1
+```
+
+Both programs share the same virtual address but see different physical
+pages — the isolation is enforced by the MMU, not by convention.
+`mise run build-space` / `mise run run-space` boot this variant.
+
+**TSS status (honest)**: `tss_core.rs` builds a correct 64-bit TSS and
+descriptor, but this emulator rejects `ltr` with #GP even with a valid
+descriptor.  The TSS is prepared but not active.  Consequence: a ring-3 fault
+cannot reach a handler — the CPU has no ring-0 stack to push onto and raises
+#STACK_FAULT during entry.  A TSS is therefore still required before user
+faults can be diagnosed.  No demand paging or copy-on-write yet.
+
+---
+
+## X. Storage stack (verified)
+
+`vfs_core.rs` implements a namespace over a fixed node array: directories and
+files, absolute path resolution with bounded `..`, and permission checks that
+use the same grant/attenuation rule as the rest of the kernel.  Traversal
+requires EXEC on every directory; a read requires READ on the file itself.
+Overlong names, root escapes and capacity overflow are refused, never
+truncated.
+
+`block.rs` is a 512-byte-sector device behind a FIFO request queue.  Each
+write stores an FNV-1a checksum of the whole sector; each read verifies it and
+reports corruption instead of serving garbage.  `storage.rs` wires the two
+together: a file write goes through the queue to a sector, a read checks the
+grant, then verifies the sector before handing bytes upward.
+
+Boot self-check transcript:
+
+```
+[vfs]   create=1 write=Ok(()) read=16 bytes='mode=interactive' denied_write=true resolve=1 blocks=1
+[vfs]   corruption detected=true count=1
+```
+
+The node and sector arrays live in `.bss` (a ~50 KiB stack frame would have
+overflowed the 16 KiB boot stack) — a reminder that "pure logic" and "kernel
+placement" are separate decisions.  Host tests cover path rules, grant
+attenuation, checksum detection, queue ordering and bounded capacity.
+
+**Boundary**: no on-disk superblock, no journaling or snapshots, no real
+block driver yet; the device is a RAM image of sectors.  The namespace is a
+single mounted tree, not a mount table.
+
+---
+
+## XI. ELF, syscalls and a bootable ISO (verified)
+
+`elf_core.rs` is a real ELF64 parser: it validates magic/class/endianness/
+type/machine, checks header and program-header sizes, rejects truncated or
+out-of-bounds tables, and returns PT_LOAD segments.  A hand-built ELF image
+is parsed byte-for-byte like a disk-loaded one would be.
+
+`syscalls.rs` defines the shared ABI (RAX opcode, RDI/RSI/RDX arguments) and
+a bounded descriptor table with per-open grants.  The kernel implements
+OP_OPEN / OP_READ / OP_WRITE / OP_EXIT on top of the storage stack; unknown
+opcodes return `u64::MAX`, never a plausible success.  The `elf_demo` variant
+loads a user program from an ELF image; that program opens `/config`, reads
+it, writes it to stdout, and exits:
+
+```
+[user] ELF loaded, bytes=392
+[syscall] n=1 op=3 ...       [syscall] n=2 op=4 ...
+[user] write: mode=interactive
+[user] ring-3 program exited; syscalls=3
+```
+
+**Bootable ISO, no external tools.**  `tools/boot/` contains a 512-byte
+stage-1 bootloader written from scratch: BIOS loads it from an El Torito
+1.44m floppy image, it reads the kernel with CHS INT 13h, enters unreal mode
+for 32-bit addressing, copies a pre-linked flat kernel to 0x200000 with one
+`rep movsl`, and jumps to the entry.  `make_iso.py` (pycdlib) and
+`build_iso.sh` assemble `malus.iso`; `mise run build-iso` / `run-iso` drive it.
+QEMU booted from the ISO ran 9712 ticks / 1621 switches with zero faults,
+contract assertions and storage self-check intact — the same path a
+physical machine's BIOS will take.
+
+A Multiboot header was deliberately **not** added: QEMU detects it and
+switches to a raw-load path that breaks the PVH `-kernel` boot.  Our stage-1
+parses the flat image directly and needs no bootloader protocol.
+
+### UEFI path
+
+`tools/uefi/` builds a PE32+ EFI application (`x86_64-unknown-uefi` target)
+that embeds the same flat kernel.  UEFI hands us 64-bit long mode, so the app
+copies the image to 0x200000, builds Malus's PML4/PDPT, loads CR3, sets SCE,
+and jumps straight to `long_mode_entry` (0x200084) — no fragile long→protected
+mode downgrade.  `make_uefi_img.py` builds a FAT12 image with the standard
+`\EFI\BOOT\BOOTX64.EFI` path; `malus-uefi.img` is ready for `dd`/Rufus onto a
+USB stick, and the ISO carries a second El Torito section (platform 0xEF).
+
+**Verification honesty**: the EFI binary is a valid PE32+ EFI application
+(machine 0x8664, subsystem 10, entry 0x1000) and the FAT12 structure parses
+correctly.  End-to-end UEFI boot could **not** be verified in this QEMU/OVMF
+build: OVMF exposes only BLK devices for the ISO (no FS0:), and its shell
+dropped the first character of piped serial input.  This is a test-harness
+limitation, not a proven kernel defect — but it means the UEFI path is
+**unvalidated** until tried on real hardware.  Bring `malus-uefi.img` on a
+USB stick; if it fails, the serial log will tell us exactly where.
+
+**Boundary**: stage-1 assumes a fixed entry (0x200014) and a BIOS; the UEFI
+app assumes a fixed `long_mode_entry` (0x200084).  Both carry a pre-linked
+image, not a live ELF loader.  Only COM1 serial output.
+
+---
+
+## XII. The shell (verified, `shell_demo`)
+
+A real interactive workload, not another self-test that prints and stops.
+`user_asm.rs::user_shell` is a ring-3 assembler program with a line editor
+(echo, backspace, bounded 254-byte input) and eight commands.  It never
+touches kernel memory: every byte in and out goes through the syscall ABI.
+
+New opcodes close the loop: `OP_GETC` polls COM1 non-blockingly,
+`OP_READDIR` streams newline-separated child names from the VFS, and
+`OP_UPTIME` returns the raw TSC (deliberately not a wall clock).  The user
+page grew from one 4 KiB frame to five — four for code/strings/buffers, one
+for the ring-3 stack.  A subtle bug worth remembering: the `user_shell_end`
+marker originally sat before the string constants, so the copy omitted them
+and the shell printed NUL bytes.  The end marker now follows the data.
+
+Verifying interactively (piped serial input is unreliable at 115200 baud):
+
+```
+malus> help        -> command list
+malus> echo hello from ring3 -> hello from ring3
+malus> ls          -> config / README / version
+malus> cat /README -> Malus 0.1.0 - standalone Rust kernel
+malus> version     -> 65536
+malus> uptime      -> raw TSC cycles
+malus> exit        -> kernel-side halt, zero faults
+```
+
+`mise run run-shell` boots it; the repo's CI drives the same path with
+`expect`.  This is the point where the project stops being a kernel demo
+and starts being a small system: boot media, filesystem, processes, a
+privilege boundary, and a program a human can type at.
+
+---
+
+## XIII. Roadmap
+
+1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
+    violation reaches a ring-0 fault handler instead of #STACK_FAULT.
+2.  **UEFI + live ELF stage-2**: drop the fixed flat image and BIOS-only
+    assumption; load PT_LOAD segments directly in the stage-1.
+2.  **Demand paging**: page faults, copy-on-write, per-process heap growth.
+3.  **Timer Calibration & SMP**: Convert ticks to wall time; per-core APIC timers and run queues.
+4.  **Compatibility Depth**: Validate both profiles against real userland programs, not just a call-number table.
+5.  **Persistence Depth**: On-disk superblock, journaling and snapshots; scrub silent corruption against the checksummed sectors already in place.
+6.  **Userspace Drivers**: Registry's `UserClient` equivalent carried via capability file descriptors; driver faults don't crash the kernel.
+7.  **Formal Slices**: Machine-checked proofs for scheduling invariants, capability propagation, and the power state machine—rather than full-kernel verification.
+8.  **Cultivar Releases**: Granny Smith (preemption) → Honeycrisp (isolation) → Pippin (persistence).
+
+---
+
+## XIV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

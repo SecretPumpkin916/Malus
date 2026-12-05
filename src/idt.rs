@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+//! # Interrupt descriptor table
+//!
+//! Malus owns its IDT from scratch: 256 interrupt gates, all DPL 0, all on
+//! the kernel stack.  The timer vector is the only one armed at boot; a
+//! generic fault gate catches everything else so a bug is visible instead
+//! of becoming a silent triple fault.
+
+use core::arch::asm;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Gate {
+    offset_low: u16,
+    selector: u16,
+    ist_flags: u16, // low 3 bits IST; high byte = type/S/DPL/P
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl Gate {
+    const EMPTY: Self = Self {
+        offset_low: 0,
+        selector: 0,
+        ist_flags: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        zero: 0,
+    };
+
+    /// 0x8E = present, interrupt gate, DPL 0, system segment (long mode).
+    fn new(offset: u64) -> Self {
+        Self {
+            offset_low: offset as u16,
+            selector: 0x08,
+            ist_flags: 0x8E00,
+            offset_mid: (offset >> 16) as u16,
+            offset_high: (offset >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+
+pub const TIMER_VECTOR: u8 = 0x20;
+
+static mut IDT: [Gate; 256] = [Gate::EMPTY; 256];
+
+#[repr(C, packed)]
+struct Pointer {
+    limit: u16,
+    base: u64,
+}
+
+unsafe extern "C" {
+    fn timer_entry();
+    fn fault_entry();
+}
+
+/// Install a device IRQ gate.  The vector must be in the shim's range; the
+/// per-vector stub pushes the number before entering the shared entry, which
+/// lets one Rust dispatcher serve all device sources.
+pub unsafe fn install_irq_gate(vector: u32) {
+    const NAMES: [unsafe extern "C" fn(); 16] = [
+        irq_stub_30, irq_stub_31, irq_stub_32, irq_stub_33,
+        irq_stub_34, irq_stub_35, irq_stub_36, irq_stub_37,
+        irq_stub_38, irq_stub_39, irq_stub_3a, irq_stub_3b,
+        irq_stub_3c, irq_stub_3d, irq_stub_3e, irq_stub_3f,
+    ];
+    if vector < 0x30 || vector > 0x3f {
+        return;
+    }
+    IDT[vector as usize] = Gate::new(NAMES[(vector - 0x30) as usize] as usize as u64);
+}
+
+unsafe extern "C" {
+    fn irq_stub_30(); fn irq_stub_31(); fn irq_stub_32(); fn irq_stub_33();
+    fn irq_stub_34(); fn irq_stub_35(); fn irq_stub_36(); fn irq_stub_37();
+    fn irq_stub_38(); fn irq_stub_39(); fn irq_stub_3a(); fn irq_stub_3b();
+    fn irq_stub_3c(); fn irq_stub_3d(); fn irq_stub_3e(); fn irq_stub_3f();
+}
+
+pub unsafe fn init() {
+    // Fault gates first: a bad access after we enable interrupts should be
+    // reported, not swallowed by a missing descriptor.
+    for vector in [0x06u8, 0x0D, 0x0E, 0xFF] {
+        IDT[vector as usize] = Gate::new(fault_entry as usize as u64);
+    }
+    IDT[TIMER_VECTOR as usize] = Gate::new(timer_entry as usize as u64);
+
+    let pointer = Pointer {
+        limit: (core::mem::size_of_val(&IDT) - 1) as u16,
+        base: core::ptr::addr_of!(IDT) as u64,
+    };
+    asm!("lidt [{}]", in(reg) &pointer, options(nostack, preserves_flags));
+}

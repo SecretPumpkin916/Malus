@@ -30,6 +30,8 @@ pub enum Op {
     DomainAllows = 13,
     RunSlices = 14,
     Trace = 15,
+    /// Translate a foreign ABI call through `compat` before dispatching.
+    ViaAbi = 16,
 }
 
 impl Op {
@@ -51,6 +53,7 @@ impl Op {
             13 => Some(Self::DomainAllows),
             14 => Some(Self::RunSlices),
             15 => Some(Self::Trace),
+            16 => Some(Self::ViaAbi),
             _ => None,
         }
     }
@@ -230,6 +233,28 @@ pub fn dispatch(
         }
 
         Op::Trace => Reply::ok(arbiter.ticks),
+
+        Op::ViaAbi => {
+            let Some(abi) = crate::compat::Abi::from_raw(invoke.a as u8) else {
+                return Reply::err(Status::BadArg);
+            };
+            let regs = crate::compat::Registers {
+                rax: invoke.b,
+                rdi: invoke.c,
+                rsi: 0,
+                rdx: 0,
+                r10: 0,
+                r8: 0,
+                r9: 0,
+            };
+            match crate::compat::translate(abi, regs) {
+                crate::compat::Translation::Call(inner) => {
+                    dispatch(inner, arbiter, domains, registry)
+                }
+                crate::compat::Translation::Value(v) => Reply::ok(v),
+                crate::compat::Translation::Unsupported => Reply::err(Status::BadOp),
+            }
+        }
     }
 }
 

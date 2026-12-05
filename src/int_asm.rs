@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT
+//! # Interrupt assembly stubs
+//!
+//! The CPU enters an interrupt gate with RFLAGS, CS and RIP already pushed.
+//! We push the remaining general-purpose registers to build a complete
+//! `Context` on the current actor's stack, hand that stack pointer to Rust,
+//! and get the *next* actor's stack pointer back.  Restoring and `iretq`
+//! then resumes a different actor — that is the context switch, with no
+//! separate mechanism and no cooperative yield.
+
+core::arch::global_asm!(
+    r#"
+    .section .text, "ax"
+    .align 16
+
+    /* ---- periodic timer: vector 0x20 ---- */
+    .global timer_entry
+timer_entry:
+    /* CPU already pushed: RIP, CS, RFLAGS (same privilege, no error code). */
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    /* rdi = saved context pointer for Rust */
+    movq %rsp, %rdi
+    call timer_dispatch
+
+    /* rax = next actor's saved context pointer.  Switch to its stack and
+     * restore registers, then `iretq` back to wherever it was interrupted
+     * (or to its synthetic entry frame).  This mirrors actor_start exactly. */
+    movq NEXT_RSP(%rip), %rsp
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    sti                        /* ret leaves IF cleared; re-enable for the next actor */
+    ret
+
+    /* ---- first entry into an actor: jump via a full context restore ----
+     * `rdi` = saved context base (the rax slot).  Mirrors timer_entry's
+     * restore path exactly, so the first switch and every later one use
+     * the same stack discipline. */
+    .global actor_start
+actor_start:
+    /* rdi = top of the actor's stack.  Set it up as a fresh frame and
+     * `call` into Rust; interrupts become enabled by sti on the first tick
+     * via the timer gate, so no iretq trickery is needed for first entry. */
+    movq %rdi, %rsp
+    xorq %rbp, %rbp
+    call actor_entry
+1:  hlt
+    jmp 1b
+
+    /* ---- shared device IRQ gate: vectors 0x30-0x3f ----
+     * A device interrupt does not switch actors.  It saves the register
+     * image, lets the shim decode the vector and call the registered driver
+     * handler, then restores and returns with iretq.  Each vector needs its
+     * own stub because the CPU does not push the vector number itself; the
+     * stubs push it before jumping into the common path. */
+    .global irq_dispatch_entry
+irq_dispatch_entry:
+    /* rdi was pushed by the per-vector stub: the vector number. */
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq %rsp, %rdi
+    call irq_dispatch
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    addq $8, %rsp              /* drop the vector number pushed by the stub */
+    iretq
+
+    .macro IRQ_STUB hex, dec
+    .global irq_stub_\dec
+irq_stub_\dec:
+    pushq $0x\hex
+    jmp irq_dispatch_entry
+    .endm
+
+    IRQ_STUB 30, 30
+    IRQ_STUB 31, 31
+    IRQ_STUB 32, 32
+    IRQ_STUB 33, 33
+    IRQ_STUB 34, 34
+    IRQ_STUB 35, 35
+    IRQ_STUB 36, 36
+    IRQ_STUB 37, 37
+    IRQ_STUB 38, 38
+    IRQ_STUB 39, 39
+    IRQ_STUB 3a, 3a
+    IRQ_STUB 3b, 3b
+    IRQ_STUB 3c, 3c
+    IRQ_STUB 3d, 3d
+    IRQ_STUB 3e, 3e
+    IRQ_STUB 3f, 3f
+
+    /* ---- first entry via iretq: same path as every later switch ----
+     * rdi = synthetic frame base (rax slot).  Pop the 15 saved GPRs, then
+     * iretq consumes RIP/CS/RFLAGS and lands on the actor stack with IF=1
+     * from the synthetic frame.  Identical to timer_entry's restore tail. */
+    .global enter_iretq
+enter_iretq:
+    movq %rdi, %rsp
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    iretq
+
+    /* ---- iretq -> Rust trampoline ----
+     * The synthetic frame's rip points here.  iretq lands with RSP at the
+     * actor's stack top; we only call Rust (which pushes its own return
+     * address) and never touch RSP ourselves. */
+    .global actor_thunk
+actor_thunk:
+    sti                        /* ret does not restore RFLAGS; enable ticks */
+    call actor_entry
+1:  hlt
+    jmp 1b
+
+    /* ---- generic fault gate ----
+     * #PF/#GPF/#UD push an error code before the CPU frame.  We normalise it
+     * away so the Rust handler always sees the same Context layout. */
+    .global fault_entry
+fault_entry:
+    /* A fault from ring 3 arrives on the user stack.  Without a loaded TSS
+     * the handler would keep using that stack and double-fault.  Detect the
+     * user CS (RPL 3) and copy the CPU frame onto the dedicated ring-0 stack
+     * before touching anything else.  The frame at entry is:
+     *   +0 error code, +8 RIP, +16 CS, +24 RFLAGS, +32 RSP, +40 SS. */
+    movq 16(%rsp), %rax
+    testq $3, %rax
+    jz .Lfault_kernel
+    movq %rsp, %r12            /* user frame base */
+    movq $ring0_stack_top, %rsp
+    subq $48, %rsp             /* room for error code + 5-frame */
+    movq 0(%r12), %rax
+    movq %rax, 0(%rsp)
+    movq 8(%r12), %rax
+    movq %rax, 8(%rsp)
+    movq 16(%r12), %rax
+    movq %rax, 16(%rsp)
+    movq 24(%r12), %rax
+    movq %rax, 24(%rsp)
+    movq 32(%r12), %rax
+    movq %rax, 32(%rsp)
+    movq 40(%r12), %rax
+    movq %rax, 40(%rsp)
+.Lfault_kernel:
+    addq $8, %rsp              /* discard the error code */
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+    movq %rsp, %rdi
+    call fault_dispatch
+    cli
+1:  hlt
+    jmp 1b
+"#,
+    options(att_syntax),
+);

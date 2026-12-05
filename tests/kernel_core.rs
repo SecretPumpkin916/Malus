@@ -13,6 +13,10 @@
 mod contract;
 #[path = "../src/identity.rs"]
 mod identity;
+#[path = "../src/compat.rs"]
+mod compat;
+#[path = "../src/gate.rs"]
+mod gate;
 #[path = "../src/actor.rs"]
 mod actor;
 #[path = "../src/arbiter.rs"]
@@ -21,8 +25,20 @@ mod arbiter;
 mod domain;
 #[path = "../src/registry.rs"]
 mod registry;
-#[path = "../src/gate.rs"]
-mod gate;
+#[path = "../src/kpi_core.rs"]
+mod kpi_core;
+#[path = "../src/paging_core.rs"]
+mod paging_core;
+#[path = "../src/tss_core.rs"]
+mod tss_core;
+#[path = "../src/vfs_core.rs"]
+mod vfs_core;
+#[path = "../src/block.rs"]
+mod block;
+#[path = "../src/elf_core.rs"]
+mod elf_core;
+#[path = "../src/syscalls.rs"]
+mod syscalls;
 
 use arbiter::Arbiter;
 use contract::{Class, Device, PowerState, Vow};
@@ -164,4 +180,71 @@ fn gate_identity_and_vow_are_consistent() {
     let again = gate::dispatch(Invoke::new(Op::NarrowVow, 1, Vow::NET, 0),
         &mut arbiter, &domains, &mut registry);
     assert_eq!(again.status, Status::Denied);
+}
+
+#[test]
+fn irq_table_is_independent_of_domain_ceiling() {
+    // An external device source claiming an interrupt must not be able to
+    // influence the authority model: the two state machines are separate,
+    // and neither is reachable through the other.
+    let (mut arbiter, domains, mut registry) = fixture();
+    let mut table = kpi_core::IrqTable::new();
+    assert_eq!(table.register(kpi_core::IRQ_BASE + 5, "peripheral"), 0);
+    assert!(table.note_delivery(kpi_core::IRQ_BASE + 5));
+    assert_eq!(table.deliveries_for(kpi_core::IRQ_BASE + 5), 1);
+
+    let escalation = gate::dispatch(
+        Invoke::new(Op::DeclareClass, 3, Class::Interactive.raw() as u64, 1),
+        &mut arbiter, &domains, &mut registry);
+    assert_eq!(escalation.status, Status::Denied);
+    assert_eq!(table.active_count(), 1, "gate activity must not disturb IRQs");
+}
+
+#[test]
+fn irq_history_survives_release() {
+    let mut table = kpi_core::IrqTable::new();
+    let v = kpi_core::IRQ_BASE + 7;
+    assert_eq!(table.register(v, "device"), 0);
+    assert!(table.note_delivery(v));
+    assert_eq!(table.release(v), 0);
+    assert_eq!(table.active_count(), 0);
+    assert_eq!(table.deliveries_for(v), 1, "teardown must not erase diagnostics");
+}
+
+#[test]
+fn allocation_flags_reject_unknown_guarantees() {
+    assert!(kpi_core::gfp_valid(kpi_core::GFP_KERNEL));
+    assert!(kpi_core::gfp_valid(kpi_core::GFP_ATOMIC | kpi_core::GFP_DMA));
+    assert!(!kpi_core::gfp_valid(1 << 20));
+}
+
+#[test]
+fn ring3_frame_carries_dpl3_selectors() {
+    use paging_core::UserFrame;
+    // GDT: user code index 3 (0x18), user data index 4 (0x20).
+    let f = UserFrame::new(0x4000_0000, 0x18, 0x4000_2ff8, 0x20);
+    assert_eq!(f.cs, 0x1b, "code selector must be DPL 3");
+    assert_eq!(f.ss, 0x23, "data selector must be DPL 3");
+    assert_eq!(f.rflags & 0x200, 0x200, "IF must be set for user execution");
+    assert_eq!(f.rip, 0x4000_0000);
+    // Kernel selectors with RPL 3 are rejected by iretq; we never form them.
+    assert_ne!(f.cs & !3, 0x08);
+}
+
+#[test]
+fn user_and_kernel_pages_are_not_interchangeable() {
+    use paging_core::*;
+    let mut p4 = [0u64; ENTRIES];
+    let mut p3 = [0u64; ENTRIES];
+    let mut p2 = [0u64; ENTRIES];
+    let mut p1 = [0u64; ENTRIES];
+    // Kernel low-half huge page: supervisor only.
+    map_1gib(&mut p4, &mut p3, 0, 0, 0, 0, false);
+    // A user page in PDPT[1].
+    map_4kib(&mut p4, &mut p3, &mut p2, &mut p1,
+        0, 0, 0, 0x5000, 0x4000_0000, true);
+    assert!(!permits(&p4, &p3, &p2, &p1, 0x20_0000, true),
+        "ring 3 must not read kernel code");
+    assert!(permits(&p4, &p3, &p2, &p1, 0x4000_0000, true),
+        "ring 3 must read its own page");
 }

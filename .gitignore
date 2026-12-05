@@ -1,1 +1,16 @@
+# Rust / cargo build trees (feature-specific target dirs)
 /target
+/target-*
+**/target
+**/target-*
+
+# Release artifacts: uploaded to GitHub Releases, not stored in git
+*.iso
+*.img
+.malus-iso/
+*.flat
+
+# Editor / OS noise
+.DS_Store
+*.swp
+*.tmp

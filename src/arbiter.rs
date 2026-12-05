@@ -140,4 +140,8 @@ impl Arbiter {
     pub fn snapshot(&self) -> &[Option<Actor>; MAX_ACTORS] {
         &self.actors
     }
+
+    pub fn snapshot_mut(&mut self) -> &mut [Option<Actor>; MAX_ACTORS] {
+        &mut self.actors
+    }
 }

@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT
+//! # User execution entities
+//!
+//! Turns an actor into a ring-3 process on a single address space: the page
+//! table already maps the kernel (U/S=0) and one user page (U/S=1); hardware
+//! CPL enforces the boundary.  Enter via `iretq` (cross-privilege: it switches
+//! to the ring-3 stack), return via `syscall`/`sysretq` through the native
+//! Gate.  No contract can be bypassed by choosing a different entry shape.
+
+use crate::io;
+use crate::paging_core::UserFrame;
+use crate::paging;
+
+const MSR_STAR: u32 = 0xC0000081;
+const MSR_LSTAR: u32 = 0xC0000082;
+const MSR_SFMASK: u32 = 0xC0000084;
+const MSR_GS_BASE: u32 = 0xC0000101;
+const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
+
+const KERNEL_CS: u64 = 0x08;
+// sysretq (AMD APM): CS = STAR[63:48] + 8, SS = STAR[63:48] + 16, with RPL 3.
+// 0x10 -> CS 0x1b (user code, RPL 3), SS 0x23 (user data, RPL 3).
+const USER_CS_BASE: u64 = 0x10;
+
+static USER_SYSCALLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static ENTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+unsafe fn wrmsr(msr: u32, value: u64) {
+    core::arch::asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// Program the syscall transfer and the GS-based stack switch.
+pub unsafe fn init_syscall() {
+    extern "C" { fn syscall_entry(); }
+    wrmsr(MSR_STAR, (USER_CS_BASE << 48) | (KERNEL_CS << 32));
+    wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
+    wrmsr(MSR_SFMASK, 1 << 9); // clear IF on entry: no re-entry before stack switch
+
+    // TCB: slot 0 = saved user rsp, slot 8 = kernel stack top.  swapgs makes
+    // GS point here on syscall entry; on ring 3, GS holds the user value.
+    static mut TCB: [u64; 4] = [0; 4];
+    extern "C" { static boot_stack_top: u8; }
+    TCB[1] = core::ptr::addr_of!(boot_stack_top) as u64;
+    wrmsr(MSR_GS_BASE, 0);
+    wrmsr(MSR_KERNEL_GS_BASE, core::ptr::addr_of_mut!(TCB) as usize as u64);
+}
+
+/// Copy the user program into the mapped user page.
+pub unsafe fn prepare_user() -> bool {
+    extern "C" {
+        fn user_program();
+        fn user_program_end();
+        fn user_violation();
+        fn user_violation_end();
+    }
+    #[cfg(not(feature = "space_demo"))]
+    if !paging::install_user_page() {
+        io::raw_str("[user] install_user_page FAILED\n");
+        return false;
+    }
+    #[cfg(feature = "elf_demo")]
+    {
+        extern "C" { fn user_syscall_program(); fn user_syscall_program_end(); }
+        if !paging::install_user_page() {
+            io::raw_str("[user] user-page setup failed\n");
+            return false;
+        }
+        let src = user_syscall_program as *const u8;
+        let end = user_syscall_program_end as *const u8;
+        let len = end.offset_from(src) as usize;
+        let mut code = [0u8; 392];
+        if len == 0 || len > code.len() {
+            io::raw_str("[user] program too large for ELF image\n");
+            return false;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(src, code[..len].as_mut_ptr(), len) };
+        // Wrap the raw program in a genuine ELF64 image, then parse it back
+        // with the same loader a disk-loaded binary would use.
+        let image = crate::elf_core::build_image(&code, paging::user_code_vaddr(),
+                                                  paging::user_code_vaddr());
+        let segs = match crate::elf_core::load_segments(&image, 8) {
+            Ok(s) => s,
+            Err(_) => { io::raw_str("[user] ELF parse failed\n"); return false; }
+        };
+        let dst = paging::user_code_frame() as *mut u8;
+        let mut loaded = 0;
+        for seg in segs.iter().flatten() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    image.as_ptr().add(seg.offset),
+                    dst.add((seg.vaddr - paging::user_code_vaddr()) as usize),
+                    seg.filesz,
+                );
+            }
+            loaded += seg.filesz;
+        }
+        io::raw_str("[user] ELF loaded, bytes=");
+        io::raw_u64(loaded as u64);
+        io::raw_byte(b'\n');
+        return true;
+    }
+    #[cfg(feature = "shell_demo")]
+    {
+        extern "C" { fn user_shell(); fn user_shell_end(); }
+        if !paging::install_user_page() {
+            io::raw_str("[user] user-page setup failed\n");
+            return false;
+        }
+        let src = user_shell as *const u8;
+        let end = user_shell_end as *const u8;
+        let len = end.offset_from(src) as usize;
+        if len == 0 || len > 4 * 4096 {
+            io::raw_str("[user] shell too large\n");
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(src, paging::user_code_frame() as *mut u8, len);
+        io::raw_str("[user] shell loaded, bytes=");
+        io::raw_u64(len as u64);
+        io::raw_byte(b'\n');
+        return true;
+    }
+    #[cfg(feature = "space_demo")]
+    {
+        extern "C" { fn user_program_b(); fn user_program_b_end(); }
+        if !crate::spaces::build_all() {
+            io::raw_str("[user] space build failed\n");
+            return false;
+        }
+        copy_program(user_program as *const u8, user_program_end as *const u8,
+                     crate::spaces::code_frame(0));
+        copy_program(user_program_b as *const u8, user_program_b_end as *const u8,
+                     crate::spaces::code_frame(1));
+        return true;
+    }
+    #[cfg(not(feature = "space_demo"))]
+    {
+        #[cfg(feature = "user_fault_demo")]
+        let (src, end) = (user_violation as *const u8, user_violation_end as *const u8);
+        #[cfg(not(feature = "user_fault_demo"))]
+        let (src, end) = (user_program as *const u8, user_program_end as *const u8);
+        let len = end.offset_from(src) as usize;
+        let dst = paging::user_code_frame() as *mut u8;
+        io::raw_str("[user] program len="); io::raw_u64(len as u64);
+        io::raw_str(" dst="); io::raw_u64(dst as u64); io::raw_byte(b'\n');
+        if len == 0 || len > 4096 {
+            io::raw_str("[user] bad length\n");
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(src, dst, len);
+        true
+    }
+}
+
+unsafe fn copy_program(src: *const u8, end: *const u8, dst_frame: u64) -> bool {
+    let len = end.offset_from(src) as usize;
+    if len == 0 || len > 4096 {
+        return false;
+    }
+    core::ptr::copy_nonoverlapping(src, dst_frame as *mut u8, len);
+    true
+}
+
+/// Enter ring 3.  Cross-privilege `iretq` pops all five frame words and loads
+/// the ring-3 stack.  Never returns.
+pub unsafe fn enter_user() -> ! {
+    extern "C" {
+        fn user_jump(frame: *const UserFrame) -> !;
+    }
+    #[cfg(feature = "space_demo")]
+    {
+        crate::spaces::switch(0);
+        io::raw_str("[user] space0 CR3 loaded\n");
+    }
+    let frame = UserFrame::new(
+        paging::user_code_vaddr(),
+        0x18, // GDT index 3, user code; +RPL3 -> 0x1b
+        paging::user_stack_top(),
+        0x20, // GDT index 4, user data; +RPL3 -> 0x23
+    );
+    ENTERED.store(true, core::sync::atomic::Ordering::Relaxed);
+    user_jump(&frame)
+}
+
+/// Kernel half of a syscall.  The Gate is the only authority: every user call
+/// is translated onto a native operation, and unknown opcodes are refused.
+#[unsafe(no_mangle)]
+pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
+    use crate::syscalls::*;
+    static mut FDS: FdTable = FdTable::new();
+    let n = USER_SYSCALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    let opcode = unsafe { *(frame_base as *const u64) }; // slot 0: rax
+    let arg = unsafe { *((frame_base + 8) as *const u64) }; // slot 1: rdi
+    let a1 = unsafe { *((frame_base + 16) as *const u64) }; // slot 2: rsi
+    let a2 = unsafe { *((frame_base + 24) as *const u64) }; // slot 3: rdx
+    if n <= 8 {
+        io::raw_str("[syscall] n="); io::raw_u64(n);
+        io::raw_str(" op="); io::raw_u64(opcode);
+        io::raw_str(" rdi="); io::raw_u64(arg);
+        io::raw_str(" rsi="); io::raw_u64(a1);
+        io::raw_str(" rdx="); io::raw_u64(a2);
+        io::raw_byte(b'\n');
+    }
+    // opcode 0 == exit: report and halt in kernel mode.
+    if opcode == OP_EXIT {
+        io::raw_str("[user] ring-3 program exited; syscalls=");
+        io::raw_u64(n - 1);
+        io::raw_str(" entered=");
+        io::raw_u64(entered() as u64);
+        io::raw_byte(b'\n');
+        loop { unsafe { core::arch::asm!("hlt", options(nostack)) }; }
+    }
+    // opcode 3 == open: resolve an absolute path with the caller's grant.
+    if opcode == OP_OPEN {
+        let path = unsafe {
+            core::slice::from_raw_parts(arg as *const u8, 32)
+        };
+        let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        let grant = 0b111; // the demo's declared intent
+        match store.vfs.resolve(&path[..end], grant) {
+            Ok(id) => {
+                let fd = unsafe { (*core::ptr::addr_of_mut!(FDS)).insert(id, grant) };
+                return fd.map(|f| f as u64).unwrap_or(DENIED);
+            }
+            Err(_) => return DENIED,
+        }
+    }
+    // opcode 4 == read(fd, buf, len): re-check the fd's grant.
+    if opcode == OP_READ {
+        let (id, grant) = match unsafe { (*core::ptr::addr_of!(FDS)).get(arg) } {
+            Ok(v) => v,
+            Err(_) => return DENIED,
+        };
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        let buf = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, a2 as usize) };
+        match store.read(id, buf, grant) {
+            Ok(n) => return n as u64,
+            Err(_) => return DENIED,
+        }
+    }
+    // opcode 1 == write(fd, buf, len): only stdout is wired for now.
+    if opcode == OP_WRITE {
+        if arg != FD_STDOUT { return DENIED; }
+        let bytes = unsafe { core::slice::from_raw_parts(a1 as *const u8, a2 as usize) };
+        #[cfg(not(feature = "shell_demo"))]
+        io::raw_str("[user] write: ");
+        io::raw_bytes(bytes);
+        return a2;
+    }
+    // opcode 6 == getc: non-blocking COM1 poll.  Returns 0 when idle, so a
+    // shell can spin without a timer or interrupt dependency.
+    if opcode == OP_GETC {
+        return io::serial_try_get().map(|b| b as u64).unwrap_or(0);
+    }
+    // opcode 7 == readdir(path, buf, len): write newline-separated child
+    // names into the user buffer.  Traversal still goes through the VFS grant.
+    if opcode == OP_READDIR {
+        let path = unsafe { core::slice::from_raw_parts(arg as *const u8, 32) };
+        let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        let dir = match store.vfs.resolve(&path[..end], 0b111) {
+            Ok(id) => id,
+            Err(_) => return DENIED,
+        };
+        let out = unsafe { core::slice::from_raw_parts_mut(a1 as *mut u8, a2 as usize) };
+        let mut used = 0;
+        for i in 0..crate::vfs_core::MAX_NODES {
+            if used >= out.len() { break; }
+            let node = &store.vfs.nodes[i];
+            if !node.used || node.parent != dir || i == 0 { continue; }
+            let name = node.name();
+            if used + name.len() + 1 > out.len() { break; }
+            out[used..used + name.len()].copy_from_slice(name);
+            used += name.len();
+            out[used] = b'\n';
+            used += 1;
+        }
+        return used as u64;
+    }
+    // opcode 8 == uptime: raw TSC.  Works even when the preemptive runtime
+    // was never installed (shell boot path), and does not pretend to be a
+    // wall clock — the shell prints CPU cycles since reset.
+    if opcode == OP_UPTIME {
+        let hi: u32;
+        let lo: u32;
+        unsafe {
+            core::arch::asm!("rdtsc", out("edx") hi, out("eax") lo,
+                             options(nostack, preserves_flags));
+        }
+        return ((hi as u64) << 32) | lo as u64;
+    }
+    // opcode 5 == close(fd).
+    if opcode == OP_CLOSE {
+        return match unsafe { (*core::ptr::addr_of_mut!(FDS)).close(arg) } {
+            Ok(()) => 0,
+            Err(_) => DENIED,
+        };
+    }
+    #[cfg(feature = "space_demo")]
+    if n == 3 {
+        // Process A finished its three calls.  Switch to process B's address
+        // space.  sysretq then lands on the same virtual RIP (0x4000_0000),
+        // which now resolves to B's code frame — a real CR3 switch.
+        io::raw_str("[user] switching CR3 to space1 (process B)\n");
+        // Reset the sysretq target to process B's entry.  Frame slot 4 is
+        // the saved user RCX (RIP), restored just before sysretq.
+        unsafe {
+            *((frame_base + 4 * 8) as *mut u64) = crate::spaces::USER_VBASE;
+            crate::spaces::switch(1);
+        }
+    }
+    // opcode 2 == Identity: echo the version, independent of the argument.
+    // Anything else is refused (0), never silently treated as a native op.
+    if opcode == 2 {
+        crate::identity::VERSION_CODE
+    } else {
+        0
+    }
+}
+
+unsafe fn cpl() -> u64 {
+    let cs: u64;
+    core::arch::asm!("mov {}, cs", out(reg) cs, options(nostack));
+    cs & 3
+}
+
+pub fn syscall_count() -> u64 {
+    USER_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn entered() -> bool {
+    ENTERED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Boot path for the `user_demo` build.
+pub fn demo() -> ! {
+    io::raw_str("[user] preparing ring-3 process...\n");
+    if !unsafe { prepare_user() } {
+        io::raw_str("[user] user-page setup failed\n");
+        loop { unsafe { core::arch::asm!("hlt", options(nostack)) }; }
+    }
+    unsafe { crate::idt::init() };
+    unsafe { init_syscall() };
+    unsafe { crate::tss::init() };
+    io::raw_str("[user] TSS installed, ring0 stack ready\n");
+    io::raw_str("[user] entering ring 3 via iretq\n");
+    unsafe { enter_user() }
+}

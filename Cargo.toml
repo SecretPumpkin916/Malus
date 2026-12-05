@@ -21,4 +21,12 @@ opt-level = 2
 lto = true
 debug = false
 
+[features]
+default = []
+user_demo = []
+user_fault_demo = ["user_demo"]
+space_demo = ["user_demo"]
+elf_demo = ["user_demo"]
+shell_demo = ["user_demo"]
+
 [workspace]

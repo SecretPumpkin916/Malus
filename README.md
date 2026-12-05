@@ -5,10 +5,10 @@
 For the full design, see [MALUS.md](MALUS.md).
 
 ```sh
-make          # Build kernel ELF
-make run      # Boot and emit full serial POST
-make test     # Host-side contract tests
-make check    # Naming invariants + compilation audit
+mise run build   # Build kernel ELF
+mise run run     # Boot and emit full serial POST
+mise run test    # Host-side contract + core tests
+mise run check   # Naming invariants + compilation audit
 ```
 
 | Directory | Contents |
@@ -18,11 +18,44 @@ make check    # Naming invariants + compilation audit
 | `src/domain.rs` | Unified resource tree; child domains narrow pointwise |
 | `src/registry.rs` | Live device object graph + three views + power plane |
 | `src/gate.rs` | Sole call gate with proprietary opcodes |
+| `src/kpi.rs` | Internal-API compatibility surface: `kmalloc`/`printk`/`request_irq`/`ioremap`/`readl`/`writel` bound to native facilities |
+| `src/kpi_core.rs` | Pure state machines behind the surface (IRQ table, lock state, flag validation) — host-testable |
+| `src/driver_sample.rs` | Externally-authored device source using only the published surface |
 | `src/trace.rs` | Kernel-wide unified diagnostic ring |
 | `src/boot.rs` | Boot annotations + 32→64-bit switch (`global_asm!`, no external assembly files) |
-| `src/io.rs` | Serial port + framebuffer |
+| `src/io.rs` | Serial port + framebuffer; `raw_*` writers are interrupt-safe |
+| `src/idt.rs` | 256-gate IDT, device IRQ gates, timer gate |
+| `src/pic.rs` / `src/pit.rs` | Remapped interrupt controller + periodic timer source |
+| `src/runtime.rs` | Per-actor stacks, register contexts, preemptive dispatch |
+| `src/paging_core.rs` / `src/paging.rs` | Pure page-table builder + user page installation (U/S boundary) |
+| `src/user.rs` / `src/user_asm.rs` | Ring-3 entry (`iretq`), syscall transfer (`LSTAR`/`swapgs`), user demos |
+| `src/spaces.rs` | Per-process PML4 tables; CR3 switch between isolated address spaces |
+| `src/tss_core.rs` / `src/tss.rs` | 64-bit TSS and descriptor (prepared; `ltr` rejected by this emulator) |
+| `src/elf_core.rs` | ELF64 parser + segment extraction, host-tested |
+| `src/syscalls.rs` | Syscall ABI (open/read/write/close/getc/readdir/uptime/exit) + bounded fd table |
+| `src/user_asm.rs` | User demos + interactive ring-3 shell (line editor, 8 commands) |
+| `tools/boot/` | 512-byte BIOS stage-1 + ISO/FAT12 builders (`build_iso.sh`) |
+| `tools/uefi/` | PE32+ EFI application: flat-kernel handoff into `long_mode_entry` |
+| `src/vfs_core.rs` | Pure namespace: inodes, absolute paths, grant-checked traversal |
+| `src/block.rs` / `src/storage.rs` | Checksummed sector device + request queue, VFS backing store |
 | `src/heap.rs` | Proprietary fixed-size arena allocator |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
-**Current Boundaries**: Can self-boot and run kernel mechanism self-tests; no interrupt preemption, SMP, demand paging, persistent storage, or userspace loader yet. See MALUS.md §VII for the roadmap.
+**Compatibility surface**: external device sources speak a conventional internal API (`kmalloc`, `kzalloc`, `kfree`, `printk`, `request_irq`, `free_irq`, `ioremap`, `readl`/`writel`, `readb`/`writeb`). The implementation is entirely native: allocations go to the local heap, log lines to the local console, IRQs through the local table and gates. The boot self-check probes an external source, claims an IRQ, delivers one interrupt, and tears it down (`[kpi] ...` in the serial transcript). No foreign source tree is linked or needed.
+
+**Preemption**: working. A remapped 8259 + PIT channel 0 drive the timer vector; the dispatcher switches actors on their own kernel stacks via a `ret`-based path. Verified at thousands of ticks and thousands of switches with all admitted actors rotating and zero faults. The Local APIC timer is retained as a source but its vector is not delivered under the emulated firmware, so the PIT is the active source.
+
+**User mode**: `user_demo` proves a ring-3 program enters via cross-privilege `iretq`, issues three `syscall` calls through the Gate, and exits — zero faults. `space_demo` (`mise run run-space`) goes further: two processes with **independent CR3 tables** and distinct physical user pages share one virtual address; process A's third syscall switches CR3 into process B, whose different markers arrive intact. Isolation is enforced by the MMU.
+
+**TSS limitation**: a correct TSS and descriptor are built, but this emulator rejects `ltr` with #GP. The TSS is prepared but not active, so a ring-3 *fault* cannot reach a handler (no ring-0 stack to push onto). The syscall path works; fault delivery is the documented next step.
+
+**Storage stack**: a VFS with grant-checked paths over a checksummed block device. The boot self-check creates a file, writes through the request queue, reads it back, refuses an unauthorised write, resolves the path, and detects an injected sector corruption — all printed as `[vfs] ...` and asserted. See MALUS.md §X.
+
+**ELF, syscalls & ISO**: `elf_demo` loads a real ELF64 image into ring 3; the user program opens a file, reads it, writes it to stdout and exits through the syscall ABI. `malus.iso` is a bootable El Torito image built without GRUB or external ISO tools — a 512-byte stage-1 bootloader reads a pre-linked kernel via CHS, enters unreal mode, and jumps to 32-bit entry. `mise run build-iso` / `run-iso` build and boot it. QEMU from the ISO ran 9712 ticks / 1621 switches with zero faults.
+
+**UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
+
+**Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through a new `OP_GETC` syscall and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. The boot filesystem ships `/config`, `/README` and `/version`. This is the first workload that looks like a small operating system rather than a self-test.
+
+**Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

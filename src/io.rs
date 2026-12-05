@@ -88,6 +88,53 @@ impl Write for Console {
     }
 }
 
+/// Poll COM1 for an incoming byte.  Returns None when no data is waiting;
+/// never blocks and never touches interrupts, so it is safe from a syscall
+/// handler running with IF cleared.
+pub fn serial_try_get() -> Option<u8> {
+    unsafe {
+        // Line Status Register bit 0 = Data Ready.
+        if inb(COM1 + 5) & 1 != 0 {
+            Some(inb(COM1))
+        } else {
+            None
+        }
+    }
+}
+
+/// Raw serial output for interrupt context: no formatting machinery, no
+/// allocation, no VGA.  Safe to call with interrupts disabled.
+pub fn raw_byte(b: u8) {
+    serial_put(b);
+}
+
+pub fn raw_str(s: &str) {
+    for &b in s.as_bytes() {
+        serial_put(b);
+    }
+}
+
+pub fn raw_bytes(bytes: &[u8]) {
+    for &b in bytes {
+        serial_put(b);
+    }
+}
+
+pub fn raw_u64(mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    if value == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    }
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    raw_str(core::str::from_utf8(&buf[i..]).unwrap_or("?"));
+}
+
 #[macro_export]
 macro_rules! print {
     ($($arg:tt)*) => {{
