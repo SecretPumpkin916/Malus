@@ -39,6 +39,12 @@ mod block;
 mod elf_core;
 #[path = "../src/syscalls.rs"]
 mod syscalls;
+#[path = "../src/heap_core.rs"]
+mod heap_core;
+#[path = "../src/pmm_core.rs"]
+mod pmm_core;
+#[path = "../src/persist_core.rs"]
+mod persist_core;
 
 use arbiter::Arbiter;
 use contract::{Class, Device, PowerState, Vow};

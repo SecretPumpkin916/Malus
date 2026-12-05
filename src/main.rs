@@ -22,6 +22,9 @@ mod contract;
 mod domain;
 mod gate;
 mod heap;
+mod heap_core;
+mod pmm_core;
+mod persist_core;
 mod identity;
 mod idt;
 mod int_asm;
@@ -271,6 +274,30 @@ fn self_check() -> Arbiter {
         println!("[vfs]   shell filesystem: /config /README /version");
     }
     trace.push(Origin::Port, 0x41, got as u64, Class::Standard);
+
+    // ---- tier-2 foundations: recyclable heap, page frames, snapshots ----
+    {
+        use pmm_core::Pmm;
+        let mut map = [0u64; 4];
+        let mut pm = Pmm::new(256);
+        if pm.init(&mut map).is_ok() {
+            let f = pm.alloc(&mut map, 0).unwrap_or(0);
+            let _ = pm.free(&mut map, f);
+        }
+        // Snapshot round-trip of the first sector of /config's backing store.
+        let mut image = [0u8; persist_core::HEADER + persist_core::SECTOR + 4];
+        let mut one = [[0u8; persist_core::SECTOR]; 1];
+        let mut out = [0u8; 32];
+        let n = store.read(cfg, &mut out, vfs_core::ALL).unwrap_or(0);
+        one[0][..n].copy_from_slice(&out[..n]);
+        if let Ok(len) = persist_core::encode(&one, &mut image) {
+            let mut back = [[0u8; persist_core::SECTOR]; 1];
+            if persist_core::decode(&image[..len], &mut back).is_ok() {
+                println!("[tier2] heap_frees={} pmm_free={} snapshot={} bytes",
+                    heap::frees(), pm.free_count(), len);
+            }
+        }
+    }
 
     // ---- unified trace ----
     println!("[trace]  {} records ({} total):", trace.len(), trace.total);

@@ -38,7 +38,9 @@ mise run check   # Naming invariants + compilation audit
 | `tools/uefi/` | PE32+ EFI application: flat-kernel handoff into `long_mode_entry` |
 | `src/vfs_core.rs` | Pure namespace: inodes, absolute paths, grant-checked traversal |
 | `src/block.rs` / `src/storage.rs` | Checksummed sector device + request queue, VFS backing store |
-| `src/heap.rs` | Proprietary fixed-size arena allocator |
+| `src/heap_core.rs` / `src/heap.rs` | Boundary-tagged recyclable heap + GlobalAlloc shim |
+| `src/pmm_core.rs` | Bitmap physical frame allocator (demand-paging substrate) |
+| `src/persist_core.rs` | Versioned, checksummed snapshot codec |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
@@ -57,5 +59,7 @@ mise run check   # Naming invariants + compilation audit
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 
 **Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through a new `OP_GETC` syscall and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. The boot filesystem ships `/config`, `/README` and `/version`. This is the first workload that looks like a small operating system rather than a self-test.
+
+**Tier 2 foundations**: the heap now recycles memory (`heap_core.rs`), a bitmap PMM manages 4 KiB frames (`pmm_core.rs`), and a versioned snapshot codec (`persist_core.rs`) gives the RAM filesystem a real on-disk format. 131 host tests; boot self-check prints `[tier2] heap_frees=... pmm_free=... snapshot=...`.
 
 **Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

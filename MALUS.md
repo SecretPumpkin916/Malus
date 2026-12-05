@@ -340,7 +340,30 @@ privilege boundary, and a program a human can type at.
 
 ---
 
-## XIII. Roadmap
+## XIII. Tier 2 foundations (verified)
+
+Three "skeleton without flesh" subsystems got real logic this round, each
+host-tested and wired into the boot self-check:
+
+- **Recyclable heap** (`heap_core.rs` + `heap.rs`): boundary-tagged blocks
+  with a USED bit, header/footer, first-fit and O(1) next / O(n) previous
+  coalescing. The `GlobalAlloc` shim now actually calls `dealloc` — the old
+  bump allocator's no-op is gone. A spin lock guards IRQ-time frees.
+  `[tier2] heap_frees=1` in the boot transcript.
+- **Physical frame allocator** (`pmm_core.rs`): bitmap over 4 KiB frames,
+  frame 0 permanently reserved, hinted first-free scan, exact accounting.
+  This is the substrate for demand paging — no paging is built on it yet.
+- **Snapshot codec** (`persist_core.rs`): versioned `MALUSFS1` image with a
+  magic, sector count and FNV checksum. Encode/decode round-trips and refuses
+  bad magic, version, truncation or corruption. This is the on-disk format a
+  future block driver will write; the device behind `block.rs` is still RAM.
+
+131 host tests pass. The three modules are pure logic, so the same source
+compiles into the kernel and the test suite.
+
+---
+
+## XIV. Roadmap
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
@@ -356,7 +379,7 @@ privilege boundary, and a program a human can type at.
 
 ---
 
-## XIV. In One Sentence
+## XV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

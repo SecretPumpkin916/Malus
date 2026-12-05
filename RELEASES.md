@@ -1,6 +1,6 @@
-# Malus 0.1.0 "Fuji"
+# Malus 0.2.0 "Fuji"
 
-First tagged release. A standalone, pure-Rust x86_64 kernel that boots from
+Tier-2 foundations release. A standalone, pure-Rust x86_64 kernel that boots from
 both BIOS and UEFI media, enforces a hardware privilege boundary, and ships a
 filesystem-backed interactive shell.
 
@@ -26,10 +26,13 @@ filesystem-backed interactive shell.
 - VFS with grant-checked traversal, checksummed block device, three files
 - ELF64 loader + bounded syscall ABI (open/read/write/close/getc/readdir/uptime/exit)
 - Interactive ring-3 shell: help, echo, cat, ls, version, uptime, clear, exit
+- Recyclable heap with coalescing (dealloc is real, not a no-op)
+- Bitmap physical frame allocator (substrate for demand paging)
+- Versioned, checksummed snapshot codec (on-disk format groundwork)
 
 ## Verification
 
-100 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
+131 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
 ELF and syscall modules plus a 53-case integration suite. Every kernel
 variant compiles; naming invariants and the build audit are green.
 

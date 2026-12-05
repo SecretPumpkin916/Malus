@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! Malus heap — a bump allocator over a static arena.
+//! Malus heap — recyclable free-list allocator over a static arena.
 //!
-//! A standalone kernel owns its own memory policy.  Early boot is single-core
-//! and allocations are monotonic, so a compare-and-swap bump pointer is both
-//! sufficient and honest: `dealloc` is deliberately a no-op, which is the
-//! contract every caller sees.  Deliberate, not an omission.
+//! The bump allocator could only grow; `dealloc` was a documented no-op.
+//! This shim wires `heap_core::Heap` (boundary tags + coalescing, host-tested)
+//! into GlobalAlloc.  A small spin lock guards the arena so IRQ-time frees
+//! cannot race a context switch.  Allocation is first-fit, O(arena blocks).
 
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::heap_core::{Heap, ALIGN};
 
 pub const HEAP_SIZE: usize = 64 * 1024;
 
@@ -15,41 +17,55 @@ pub const HEAP_SIZE: usize = 64 * 1024;
 struct Arena([u8; HEAP_SIZE]);
 
 static mut HEAP: Arena = Arena([0; HEAP_SIZE]);
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+static mut META: Heap = Heap::new(HEAP_SIZE);
+static LOCK: AtomicBool = AtomicBool::new(false);
 
-pub struct Bump;
+struct Guard;
+impl Guard {
+    fn take() -> Self {
+        while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        Guard
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) { LOCK.store(false, Ordering::Release); }
+}
 
-unsafe impl GlobalAlloc for Bump {
+pub struct Recycler;
+
+unsafe impl GlobalAlloc for Recycler {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let base = core::ptr::addr_of!(HEAP) as usize;
-        loop {
-            let cur = NEXT.load(Ordering::Relaxed);
-            let aligned = (base + cur + layout.align() - 1) & !(layout.align() - 1);
-            let offset = aligned - base;
-            let end = match offset.checked_add(layout.size()) {
-                Some(v) => v,
-                None => return core::ptr::null_mut(),
-            };
-            if end > HEAP_SIZE {
-                return core::ptr::null_mut();
-            }
-            if NEXT
-                .compare_exchange_weak(cur, end, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                return aligned as *mut u8;
-            }
+        // Initialise lazily: the very first allocation formats the arena.
+        static READY: AtomicBool = AtomicBool::new(false);
+        let _g = Guard::take();
+        let mem = &mut *core::ptr::addr_of_mut!(HEAP);
+        let meta = &mut *core::ptr::addr_of_mut!(META);
+        if !READY.load(Ordering::Relaxed) {
+            if meta.init(&mut mem.0).is_err() { return core::ptr::null_mut(); }
+            READY.store(true, Ordering::Relaxed);
+        }
+        let base = mem.0.as_ptr() as usize;
+        match meta.alloc(&mut mem.0, layout.size(), layout.align().min(ALIGN)) {
+            Some(off) => (base + off) as *mut u8,
+            None => core::ptr::null_mut(),
         }
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {
-        // Monotonic arena: individual frees are not reclaimable by design.
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+        let _g = Guard::take();
+        let mem = &mut *core::ptr::addr_of_mut!(HEAP);
+        let meta = &mut *core::ptr::addr_of_mut!(META);
+        let base = mem.0.as_ptr() as usize;
+        let off = ptr as usize - base;
+        let _ = meta.free(&mut mem.0, off);
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: Bump = Bump;
+static ALLOCATOR: Recycler = Recycler;
 
-pub fn used() -> usize {
-    NEXT.load(Ordering::Relaxed)
-}
+pub fn used() -> usize { unsafe { (*core::ptr::addr_of!(META)).allocated } }
+pub fn frees() -> usize { unsafe { (*core::ptr::addr_of!(META)).frees } }
+pub fn coalesces() -> usize { unsafe { (*core::ptr::addr_of!(META)).coalesces } }
