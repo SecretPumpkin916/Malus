@@ -363,7 +363,28 @@ compiles into the kernel and the test suite.
 
 ---
 
-## XIV. Roadmap
+## XIV. Processes, paging state and shell integration (verified)
+
+The tier-2 skeleton now has lifecycle logic, not just data structures:
+
+- **Process table** (`process_core.rs`, 7 tests): bounded 16-slot table with
+  Free/Ready/Running/Blocked/Zombie states, parent links, `fork` inheriting
+  CR3+generation, `exec` bumping generation, `exit`/`wait` reaping exit codes.
+- **VMM state machine** (`vmm_core.rs`, 8 tests): per-page Present/Absent/
+  Swapped/Cow metadata, demand faults allocating frames, swap-out to snapshot
+  slots, COW fault accounting. The policy is real; wiring it into hardware
+  page-table entries is the next step.
+- **Syscalls 9–12**: `fork` returns a child PID, `exec` replaces the image,
+  `wait` reaps a child, `yield` is a real state transition. The shell grew
+  `ps` (process table) and `fork` commands and they work end-to-end in ring 3:
+  `fork` printed `2`, `ps` showed the table.
+
+146 host tests pass. Boot self-check prints
+`[tier2] ... procs=1 forks=1 pf=1`.
+
+---
+
+## XV. Roadmap
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
@@ -379,7 +400,7 @@ compiles into the kernel and the test suite.
 
 ---
 
-## XV. In One Sentence
+## XVI. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

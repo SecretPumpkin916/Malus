@@ -25,6 +25,8 @@ mod heap;
 mod heap_core;
 mod pmm_core;
 mod persist_core;
+mod process_core;
+mod vmm_core;
 mod identity;
 mod idt;
 mod int_asm;
@@ -293,8 +295,16 @@ fn self_check() -> Arbiter {
         if let Ok(len) = persist_core::encode(&one, &mut image) {
             let mut back = [[0u8; persist_core::SECTOR]; 1];
             if persist_core::decode(&image[..len], &mut back).is_ok() {
-                println!("[tier2] heap_frees={} pmm_free={} snapshot={} bytes",
-                    heap::frees(), pm.free_count(), len);
+                let mut pt = process_core::ProcessTable::new();
+        let root = pt.spawn(0, 0x4000_0000).unwrap_or(0);
+        let child = pt.fork(root).unwrap_or(0);
+        let _ = pt.exit(child, 0);
+        let _ = pt.wait(root);
+        let mut vm = vmm_core::Vmm::new();
+        let _ = vm.map(1, 42);
+        let _ = vm.handle_fault(2, 43);
+        println!("[tier2] heap_frees={} pmm_free={} snapshot={} bytes procs={} forks={} pf={}",
+                    heap::frees(), pm.free_count(), len, pt.live, pt.forks, vm.faults);
             }
         }
     }

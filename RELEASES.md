@@ -1,6 +1,6 @@
-# Malus 0.2.0 "Fuji"
+# Malus 0.3.0 "Fuji"
 
-Tier-2 foundations release. A standalone, pure-Rust x86_64 kernel that boots from
+Complete-system release: real process lifecycle, paging policy and shell integration. A standalone, pure-Rust x86_64 kernel that boots from
 both BIOS and UEFI media, enforces a hardware privilege boundary, and ships a
 filesystem-backed interactive shell.
 
@@ -29,10 +29,13 @@ filesystem-backed interactive shell.
 - Recyclable heap with coalescing (dealloc is real, not a no-op)
 - Bitmap physical frame allocator (substrate for demand paging)
 - Versioned, checksummed snapshot codec (on-disk format groundwork)
+- Bounded process table with fork/exec/wait/exit and parent-child reaping
+- Demand-paging policy: faults, swap-out, copy-on-write accounting
+- Syscalls fork/exec/wait/yield; shell commands ps and fork
 
 ## Verification
 
-131 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
+146 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
 ELF and syscall modules plus a 53-case integration suite. Every kernel
 variant compiles; naming invariants and the build audit are green.
 

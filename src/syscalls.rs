@@ -17,7 +17,11 @@ pub const OP_READ: u64 = 4;
 pub const OP_CLOSE: u64 = 5;
 pub const OP_GETC: u64 = 6;      /* poll COM1, returns 0 when no byte ready */
 pub const OP_READDIR: u64 = 7;   /* list a directory into a user buffer    */
-pub const OP_UPTIME: u64 = 8;    /* scheduler tick counter                 */
+pub const OP_UPTIME: u64 = 8;    /* raw TSC (no wall-clock pretence)       */
+pub const OP_FORK: u64 = 9;      /* clone the current process              */
+pub const OP_EXEC: u64 = 10;     /* replace image: path in RDI             */
+pub const OP_WAIT: u64 = 11;     /* reap a child, return exit code          */
+pub const OP_YIELD: u64 = 12;    /* voluntary scheduling point              */
 
 pub const DENIED: u64 = u64::MAX;
 pub const FD_STDOUT: u64 = 1;

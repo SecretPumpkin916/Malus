@@ -87,6 +87,10 @@ rustc --test --edition 2021 src/pmm_core.rs -o /tmp/malus-pmm-test
 /tmp/malus-pmm-test --test-threads=1
 rustc --test --edition 2021 src/persist_core.rs -o /tmp/malus-persist-test
 /tmp/malus-persist-test --test-threads=1
+rustc --test --edition 2021 src/process_core.rs -o /tmp/malus-process-test
+/tmp/malus-process-test --test-threads=1
+rustc --test --edition 2021 src/vmm_core.rs -o /tmp/malus-vmm-test
+/tmp/malus-vmm-test --test-threads=1
 rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 /tmp/malus-core-test --test-threads=1
 """

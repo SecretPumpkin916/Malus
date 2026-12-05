@@ -41,6 +41,8 @@ mise run check   # Naming invariants + compilation audit
 | `src/heap_core.rs` / `src/heap.rs` | Boundary-tagged recyclable heap + GlobalAlloc shim |
 | `src/pmm_core.rs` | Bitmap physical frame allocator (demand-paging substrate) |
 | `src/persist_core.rs` | Versioned, checksummed snapshot codec |
+| `src/process_core.rs` | Bounded process table: fork/exec/wait/exit state machine |
+| `src/vmm_core.rs` | Demand-paging policy: faults, swap, COW |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
@@ -61,5 +63,7 @@ mise run check   # Naming invariants + compilation audit
 **Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through a new `OP_GETC` syscall and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. The boot filesystem ships `/config`, `/README` and `/version`. This is the first workload that looks like a small operating system rather than a self-test.
 
 **Tier 2 foundations**: the heap now recycles memory (`heap_core.rs`), a bitmap PMM manages 4 KiB frames (`pmm_core.rs`), and a versioned snapshot codec (`persist_core.rs`) gives the RAM filesystem a real on-disk format. 131 host tests; boot self-check prints `[tier2] heap_frees=... pmm_free=... snapshot=...`.
+
+**Processes and paging**: `process_core.rs` gives real fork/exec/wait/exit lifecycle, `vmm_core.rs` models demand faults, swap and COW, and syscalls 9–12 expose fork/exec/wait/yield to ring 3. The shell has `ps` and `fork` commands. 146 host tests.
 
 **Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

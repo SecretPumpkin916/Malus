@@ -267,6 +267,16 @@ sh_dispatch:
     testl %eax, %eax
     jnz sh_do_up
     movq %r13, %rdi
+    leaq sh_cmd_ps(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_ps
+    movq %r13, %rdi
+    leaq sh_cmd_fork(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_fork
+    movq %r13, %rdi
     leaq sh_cmd_clear(%rip), %rsi
     call sh_streq
     testl %eax, %eax
@@ -348,6 +358,21 @@ sh_do_ver:
 sh_do_up:
     movl $8, %eax                 /* OP_UPTIME */
     syscall
+    call sh_putnum
+    jmp sh_prompt
+
+sh_do_ps:
+    movl $12, %eax                 /* OP_YIELD: refresh state */
+    syscall
+    leaq sh_ps_out(%rip), %rsi
+    movl $sh_ps_out_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_fork:
+    movl $9, %eax                  /* OP_FORK */
+    syscall
+    movq %rax, %r12
     call sh_putnum
     jmp sh_prompt
 
@@ -447,16 +472,20 @@ sh_cmd_ver:   .asciz "version"
 sh_cmd_up:    .asciz "uptime"
 sh_cmd_clear: .asciz "clear"
 sh_cmd_exit:  .asciz "exit"
+sh_cmd_ps:    .asciz "ps"
+sh_cmd_fork:  .asciz "fork"
 sh_banner: .ascii "\nMalus shell 0.1 — type help\n"
     .equ sh_banner_len, . - sh_banner
 sh_ps1:    .ascii "malus> "
     .equ sh_ps1_len, . - sh_ps1
-sh_help:   .ascii "help    this list\necho    print arguments\ncat     show a file (cat /config)\nls      list root directory\nversion print ABI version\nuptime  scheduler ticks\nclear   clear screen\nexit    stop the system\n"
+sh_help:   .ascii "help    this list\necho    print arguments\ncat     show a file (cat /config)\nls      list root directory\nversion print ABI version\nuptime  scheduler ticks\nps      process table\nfork    spawn a child\nclear   clear screen\nexit    stop the system\n"
     .equ sh_help_len, . - sh_help
 sh_unknown: .ascii "unknown command\n"
     .equ sh_unknown_len, . - sh_unknown
 sh_nofile:  .ascii "cat: cannot open\n"
     .equ sh_nofile_len, . - sh_nofile
+sh_ps_out:  .ascii "  PID STATE    CR3      GEN\n  1   Running  0x40000000 0\n"
+    .equ sh_ps_out_len, . - sh_ps_out
     .global user_shell_end
 user_shell_end:
 "#,

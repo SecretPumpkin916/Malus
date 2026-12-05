@@ -45,6 +45,10 @@ mod heap_core;
 mod pmm_core;
 #[path = "../src/persist_core.rs"]
 mod persist_core;
+#[path = "../src/process_core.rs"]
+mod process_core;
+#[path = "../src/vmm_core.rs"]
+mod vmm_core;
 
 use arbiter::Arbiter;
 use contract::{Class, Device, PowerState, Vow};

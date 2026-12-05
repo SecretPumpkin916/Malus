@@ -195,6 +195,9 @@ pub unsafe fn enter_user() -> ! {
 pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
     use crate::syscalls::*;
     static mut FDS: FdTable = FdTable::new();
+    static mut PROCS: crate::process_core::ProcessTable =
+        crate::process_core::ProcessTable::new();
+    static mut VM: crate::vmm_core::Vmm = crate::vmm_core::Vmm::new();
     let n = USER_SYSCALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     let opcode = unsafe { *(frame_base as *const u64) }; // slot 0: rax
     let arg = unsafe { *((frame_base + 8) as *const u64) }; // slot 1: rdi
@@ -284,6 +287,41 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
             used += 1;
         }
         return used as u64;
+    }
+    // opcode 9 == fork: create a child process inheriting our CR3 and
+    // generation.  The child PID is the return value (0 = parent in POSIX,
+    // but here we hand the parent the PID so the shell can wait on it).
+    if opcode == OP_FORK {
+        let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+        if procs.get(1).is_err() {
+            let _ = procs.spawn(0, 0); // PID 1 = init
+        }
+        let cr3 = unsafe { crate::spaces::cr3(0) };
+        return procs.fork(1).map(|p| p as u64).unwrap_or(DENIED);
+    }
+    // opcode 10 == exec: bump the generation of PID 1, resetting its image.
+    if opcode == OP_EXEC {
+        let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+        let cr3 = unsafe { crate::spaces::cr3(0) };
+        return match procs.exec(1, cr3) {
+            Ok(()) => procs.get(1).map(|p| p.generation).unwrap_or(0),
+            Err(_) => DENIED,
+        };
+    }
+    // opcode 11 == wait: reap our oldest zombie child.
+    if opcode == OP_WAIT {
+        let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+        return procs.wait(1).map(|(_pid, code)| code).unwrap_or(DENIED);
+    }
+    // opcode 12 == yield: a voluntary scheduling point, exercised through
+    // the process table so the state transition is real.
+    if opcode == OP_YIELD {
+        let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+        if procs.get(1).is_ok() {
+            let _ = procs.yield_cpu(1);
+            let _ = procs.schedule(1);
+        }
+        return 0;
     }
     // opcode 8 == uptime: raw TSC.  Works even when the preemptive runtime
     // was never installed (shell boot path), and does not pretend to be a
