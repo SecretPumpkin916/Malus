@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Address spaces (per-process CR3)
 //!
 //! Two independent PML4 tables.  Each maps the whole low 1 GiB as a

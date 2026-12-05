@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Grant — the handle contract
 //!
 //! A `Handle` is an authority, not a name.  Possession is the whole proof:

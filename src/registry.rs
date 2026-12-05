@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Registry — the live device graph
 //!
 //! Devices are objects with state, not passive records.  The registry keeps

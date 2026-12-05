@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Vow — the intent contract
 //!
 //! At startup an actor has broad reach.  It may *declare* a narrower intent

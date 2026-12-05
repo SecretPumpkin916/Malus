@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # KPI — kernel programming interface shim
 //!
 //! Device sources are often written against a familiar internal API shape:

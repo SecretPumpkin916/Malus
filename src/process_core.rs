@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Process core — bounded process table, host-testable
 //!
 //! A real process table with lifecycle transitions, not just a CR3 trick.

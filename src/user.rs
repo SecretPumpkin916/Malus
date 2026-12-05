@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # User execution entities
 //!
 //! Turns an actor into a ring-3 process on a single address space: the page

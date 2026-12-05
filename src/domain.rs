@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Domain — the resource tree
 //!
 //! One tree for every resource ceiling: compute share, memory budget, device

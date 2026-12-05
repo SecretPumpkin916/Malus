@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Compatibility layer
 //!
 //! Malus speaks one native ABI (`Gate`).  Other systems' userland expects

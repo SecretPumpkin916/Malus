@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Trace — the unified diagnostic ring
 //!
 //! One ring for the whole kernel.  The arbiter, the gate, the port and the

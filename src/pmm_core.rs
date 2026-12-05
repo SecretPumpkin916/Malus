@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # PMM core — physical page-frame allocator, host-testable
 //!
 //! A bitmap over a caller-owned frame range.  One bit per 4 KiB page; set

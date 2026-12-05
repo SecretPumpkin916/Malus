@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Arbiter — the scheduling core
 //!
 //! This is not an add-on policy module.  The arbiter *is* the scheduler: it

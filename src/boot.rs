@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Malus boot path.
 //!
 //! A PVH entry note plus a 32 -> 64 bit handoff, written as `global_asm!`

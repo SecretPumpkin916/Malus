@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Paging glue (single address space, hardware CPL boundary)
 //!
 //! The boot map already covers the whole low 1 GiB as a supervisor huge page.

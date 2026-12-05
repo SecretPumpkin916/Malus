@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # ELF64 loader — pure parsing logic
 //!
 //! Validates an ELF64 little-endian executable and extracts its loadable

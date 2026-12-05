@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Preemptive runtime
 //!
 //! Owns the per-actor kernel stacks, the saved register contexts, and the

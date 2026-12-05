@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Console: COM1 serial + VGA text buffer.
 //!
 //! Two sinks on purpose.  The serial line carries the boot transcript to

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Actor — an execution context
 //!
 //! An actor is the only schedulable thing in Malus.  It carries its class,

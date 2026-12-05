@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Interrupt assembly stubs
 //!
 //! The CPU enters an interrupt gate with RFLAGS, CS and RIP already pushed.

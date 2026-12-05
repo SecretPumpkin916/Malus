@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # 8254 PIT — the fallback periodic source
 //!
 //! The Local APIC counter advances but this firmware configuration never

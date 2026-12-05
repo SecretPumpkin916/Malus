@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Syscall ABI and descriptor table — pure logic
 //!
 //! The ABI is shared between user and kernel: RAX = opcode, RDI/RSI/RDX =

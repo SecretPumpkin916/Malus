@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Pure page-table construction logic.
 //!
 //! No architecture registers, no physical memory: this module builds 4-level

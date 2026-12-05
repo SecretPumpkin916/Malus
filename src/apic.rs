@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Local APIC timer (MMIO)
 //!
 //! One periodic source.  The arbiter counts ticks, not nanoseconds, so

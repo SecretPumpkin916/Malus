@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Externally-authored device source
 //!
 //! This file deliberately speaks only the published kernel programming

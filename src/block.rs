@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Block layer — pure request/device logic
 //!
 //! A block device is a fixed array of 512-byte sectors behind a request

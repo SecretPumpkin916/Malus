@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # User-mode assembly surface
 //!
 //! The two instructions that cross the privilege boundary, written once in

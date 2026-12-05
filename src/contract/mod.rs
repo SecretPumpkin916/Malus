@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Malus contracts
 //!
 //! Five types, five invariants.  They depend only on `core`, so the exact

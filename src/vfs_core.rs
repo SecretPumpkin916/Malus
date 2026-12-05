@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # VFS core — pure namespace logic
 //!
 //! A tiny in-memory filesystem tree.  No allocator, no hardware: nodes live

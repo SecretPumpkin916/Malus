@@ -2,6 +2,8 @@
 
 **Monolithic shape, microkernel discipline.** A standalone, pure-Rust, self-hosting kernel.
 
+License: GPL-3.0-only. See [LICENSE](LICENSE).
+
 For the full design, see [MALUS.md](MALUS.md).
 
 ```sh

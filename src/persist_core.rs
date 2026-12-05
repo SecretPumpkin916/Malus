@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Persistence core — snapshot encode/decode, host-testable
 //!
 //! Turns a block device's sectors plus the VFS node table into a flat byte

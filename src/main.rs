@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Malus — kernel entry point.
 //!
 //! `rust_main` is called by the boot stub in `boot.rs` with the firmware

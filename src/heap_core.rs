@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Heap core — free-list allocator logic, host-testable
 //!
 //! Boundary-tagged allocator over a caller-owned byte slice.  Each block:

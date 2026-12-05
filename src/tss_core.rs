@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Pure TSS / descriptor logic — host-testable.
 //!
 //! A ring-3 interrupt or exception must land on a kernel stack.  Without a

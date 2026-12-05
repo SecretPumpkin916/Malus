@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # PowerState — the device power contract
 //!
 //! A device is a live object with a state, not a passive struct.  The whole

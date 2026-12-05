@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Interrupt descriptor table
 //!
 //! Malus owns its IDT from scratch: 256 interrupt gates, all DPL 0, all on

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # TSS glue
 //!
 //! Installs a minimal 64-bit TSS whose RSP0 points at a dedicated ring-0

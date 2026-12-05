@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! malusctl — inspect the kernel's contracts from the host.
 //!
 //! This tool compiles against the *same* contract source as the kernel, so

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Host-side integration test for the kernel core.
 //!
 //! The same modules compiled into the boot image are pulled in here with

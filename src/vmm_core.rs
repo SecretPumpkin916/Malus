@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # VMM core — demand-paging state machine, host-testable
 //!
 //! Per-virtual-page metadata: which frames back which VPNs, whether a page

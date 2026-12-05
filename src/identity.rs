@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Identity — what this kernel is
 //!
 //! One name, one version, one line of ancestry.  Malus is not a branch of

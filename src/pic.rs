@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # 8259 interrupt controller
 //!
 //! At power-on IRQ0 lands on vector 0x08, which collides with the double

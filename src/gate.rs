@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Gate — the invocation ABI
 //!
 //! Malus has one gate.  An actor declares an `Invoke`, the gate validates it

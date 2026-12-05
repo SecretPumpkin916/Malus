@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! Malus heap — recyclable free-list allocator over a static arena.
 //!
 //! The bump allocator could only grow; `dealloc` was a documented no-op.

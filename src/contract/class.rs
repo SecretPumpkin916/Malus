@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Class — the service-class contract
 //!
 //! Malus has one declaration of intent and derives every layer's priority

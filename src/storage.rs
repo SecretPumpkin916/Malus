@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! # Storage glue — VFS backed by a checksummed block device
 //!
 //! Ties the two pure cores together: a file's bytes go to a block device,
