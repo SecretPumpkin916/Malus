@@ -187,10 +187,10 @@ actor_thunk:
      * so it re-executes against the newly installed mapping. */
     .global pf_entry
 pf_entry:
-    movq 16(%rsp), %r11            /* CS of the fault */
-    testq $3, %r11
-    jnz .Lpf_from_user             /* ring-3 PF needs a working TSS ltr */
-
+    /* Both ring 0 and ring 3 arrive here with the error code at rsp+0.
+     * With a loaded TSS the CPU switches to the ring-0 stack on a ring-3
+     * fault, so the same save/dispatch/iretq sequence works for both: iretq
+     * itself decides whether to also pop RSP/SS based on the saved CS RPL. */
     pushq %r15
     pushq %r14
     pushq %r13
@@ -231,11 +231,6 @@ pf_entry:
     popq %r15
     addq $8, %rsp                  /* consume the error code */
     iretq                         /* retry the instruction that faulted */
-
-.Lpf_from_user:
-    movq 0(%rsp), %rdi
-    movq %cr2, %rsi
-    jmp pf_unhandled
 
 .Lpf_unhandled:
     movq 120(%rsp), %rdi

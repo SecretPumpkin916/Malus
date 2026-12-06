@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! # Kernel page-fault glue
 //!
-//! Implements demand mapping for the high-half window declared in
-//! `pf_core`.  The CPU delivers #PF with an error code on the stack and the
-//! faulting address in CR2; the assembly stub in `int_asm.rs` saves the full
-//! `Context`, forwards both values here, and `iretq`s back to retry the
-//! faulting instruction when we return true.
+//! Implements demand mapping for two windows declared in `pf_core`: a
+//! high-half supervisor window and a low-half ring-3 data window.  The CPU
+//! delivers #PF with an error code on the stack and the faulting address in
+//! CR2; the assembly stub in `int_asm.rs` saves the GPRs, forwards both
+//! values here, and `iretq`s back to retry the faulting instruction when we
+//! return true.
 //!
 //! Everything the handler touches is static and pre-allocated: a three-level
-//! bottom table chain under PML4[511], a two-frame pool managed by
-//! `pmm_core::Pmm`, and a counter block.  No allocator, no locks (interrupts
-//! are off inside an interrupt gate), no stack-heavy work.
+//! bottom table chain under PML4[256] for the kernel window, the boot user
+//! page table for ring 3, two `Pmm`-managed frame pools, and a counter block.
+//! No allocator, no locks (interrupts are off inside an interrupt gate), no
+//! stack-heavy work.  With a valid TSS loaded (`tss::init`), a ring-3 fault
+//! arrives on the ring-0 stack, so the same save/dispatch/iretq path serves
+//! both privilege levels.
 
 use crate::io;
 use crate::pf_core::{self, Decision, Reject, Stats, DEMAND_BASE};
 use crate::pmm_core::Pmm;
-use crate::paging_core::{PRESENT, WRITABLE, pt_index};
+use crate::paging_core::{PRESENT, WRITABLE, USER, pt_index};
 
 // PMM permanently reserves frame 0, so we need one spare slot beyond the
 // number of pages we intend to fault in.
@@ -42,6 +46,19 @@ static mut POOL_WORDS: [u64; 1] = [0; 1];
 static mut PMM: Pmm = Pmm::new(POOL_FRAMES);
 static mut STATS: Stats = Stats { mapped: 0, rejected: 0 };
 static mut READY: bool = false;
+
+// A second, independent frame pool for ring-3 demand pages.  Keeping it
+// separate from the kernel window means a user fault can never consume a
+// frame the kernel diagnostic demo has already handed out.
+const USER_POOL_FRAMES: usize = pf_core::USER_DEMAND_PAGES + 1;
+
+#[repr(C, align(4096))]
+struct UserFramePool([u8; USER_POOL_FRAMES * 4096]);
+
+static mut USER_POOL: UserFramePool = UserFramePool([0; USER_POOL_FRAMES * 4096]);
+static mut USER_POOL_WORDS: [u64; 1] = [0; 1];
+static mut USER_PMM: Pmm = Pmm::new(USER_POOL_FRAMES);
+static mut USER_READY: bool = false;
 
 /// Install the bottom tables once.  Safe to call repeatedly; the `READY`
 /// guard makes later calls a no-op so a re-init cannot reset live mappings.
@@ -78,12 +95,61 @@ pub extern "C" fn pf_dispatch(error_code: u64, cr2: u64) -> bool {
         STATS.record(decision);
         match decision {
             Decision::DemandMap { page, write } => demand_map(page, write),
+            Decision::UserDemandMap { page, write, user } => {
+                user_demand_map(page, write, user)
+            }
             Decision::Reject(reason) => {
                 log_reject(reason, cr2, error_code);
                 false
             }
         }
     }
+}
+
+/// Fault in a ring-3 data page inside the low-half user window.
+///
+/// `paging::install_user_page()` has already built PDPT[1] -> user_pd ->
+/// user_pt with U/S=1, so only the final PTE is missing.  We fill it from a
+/// private frame pool, mark it present + user, and add WRITABLE only when the
+/// #PF error code says the faulting access was a store.
+unsafe fn user_demand_map(page: u64, write: bool, user: bool) -> bool {
+    extern "C" { static mut user_pt: u8; }
+    if !USER_READY {
+        let pmm = core::ptr::addr_of_mut!(USER_PMM);
+        let words = core::ptr::addr_of_mut!(USER_POOL_WORDS);
+        if (*pmm).init(&mut *words).is_err() { return false; }
+        USER_READY = true;
+    }
+    let pmm = core::ptr::addr_of_mut!(USER_PMM);
+    let words = core::ptr::addr_of_mut!(USER_POOL_WORDS);
+    let slot = match (*pmm).alloc(&mut *words, 0) {
+        Some(s) => s,
+        None => {
+            io::raw_str("[pf]   user pool exhausted\n");
+            return false;
+        }
+    };
+    let pool = core::ptr::addr_of!(USER_POOL) as usize as u64;
+    let phys = pool + (slot as u64) * FRAME;
+    core::slice::from_raw_parts_mut(phys as *mut u8, FRAME as usize).fill(0);
+
+    let idx = pt_index(page);
+    let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
+    let mut flags = PRESENT;
+    if write { flags |= WRITABLE; }
+    if user { flags |= USER; }
+    *pt.add(idx) = phys | flags;
+
+    core::arch::asm!("invlpg [{0}]", in(reg) page, options(nostack));
+
+    io::raw_str("[pf]   user mapped vaddr=");
+    io::raw_u64(page);
+    io::raw_str(" -> frame=");
+    io::raw_u64(slot as u64);
+    io::raw_str(" write=");
+    io::raw_u64(write as u64);
+    io::raw_byte(b'\n');
+    true
 }
 
 unsafe fn demand_map(page: u64, write: bool) -> bool {

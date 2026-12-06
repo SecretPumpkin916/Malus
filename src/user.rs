@@ -60,6 +60,10 @@ pub unsafe fn prepare_user() -> bool {
         fn user_program_end();
         fn user_violation();
         fn user_violation_end();
+        #[cfg(feature = "user_pf_demo")]
+        fn user_demand_program();
+        #[cfg(feature = "user_pf_demo")]
+        fn user_demand_program_end();
     }
     #[cfg(not(feature = "space_demo"))]
     if !paging::install_user_page() {
@@ -173,9 +177,12 @@ pub unsafe fn prepare_user() -> bool {
     }
     #[cfg(not(feature = "space_demo"))]
     {
-        #[cfg(feature = "user_fault_demo")]
+        #[cfg(feature = "user_pf_demo")]
+        let (src, end) = (user_demand_program as *const u8,
+                          user_demand_program_end as *const u8);
+        #[cfg(all(not(feature = "user_pf_demo"), feature = "user_fault_demo"))]
         let (src, end) = (user_violation as *const u8, user_violation_end as *const u8);
-        #[cfg(not(feature = "user_fault_demo"))]
+        #[cfg(all(not(feature = "user_pf_demo"), not(feature = "user_fault_demo")))]
         let (src, end) = (user_program as *const u8, user_program_end as *const u8);
         let len = end.offset_from(src) as usize;
         let dst = paging::user_code_frame() as *mut u8;

@@ -546,8 +546,8 @@ which re-executes against the freshly installed mapping.
 
 Rejected faults reach `pf_unhandled`, which prints CR2, the error code and
 all five decoded flags before halting — no infinite re-fault loop.  This is
-the substrate for copy-on-write and per-process heap growth; demand paging
-for user processes still waits on a working TSS `ltr`.
+the substrate for copy-on-write and per-process heap growth.  User-mode
+demand paging arrived in §XXII once a working TSS was in place.
 
 ---
 
@@ -583,7 +583,47 @@ protection fault.
 
 ---
 
-## XXII. In One Sentence
+## XXII. Working TSS and ring-3 demand paging
+
+For a long time the TSS was "built but not loaded": `ltr` was skipped and the
+comment blamed the emulator.  It was two bugs in our own encoding:
+
+1. **`tss_descriptor` encoded SDM Figure 4-10 wrong.** The 16-byte 64-bit TSS
+   descriptor scatters fields: `limit[15:0]` at bits 0–15, `base[15:0]` at
+   16–31, `base[23:16]` at 32–39, type `0x9` at 40–43, present at 47,
+   `limit[19:16]` at 48–51, `base[31:24]` at 56–63; the high qword holds
+   `base[63:32]`.  The old code put type/P/limit-high in the high qword and
+   shifted the whole low base 32 bits — `ltr` rightly raised #GP.
+2. **`Tss` was `#[repr(C)]`, not packed.** The 4-byte `reserved0` field was
+   followed by alignment padding, so `rsp0` landed at offset 8 instead of the
+   SDM's offset 4.  `ltr` then loaded a garbage RSP0; the first ring-3 fault
+   died with #SS→#DF before ever reaching `pf_entry`.  A host test reads back
+   the raw bytes at offset 4 to pin this down.
+
+With both fixed, `tss::init` really executes `ltr {selector 0x30}` and a
+ring-3 interrupt switches to the dedicated ring-0 stack.  `pf_core::classify`
+grew a `UserDemandMap` decision: a ring-3 (`PF_U=1`) not-present data fault at
+`0x4000_5000..0x4000_6FFF` maps a U/S=1 page, writable only when `PF_W=1`.
+`pf.rs` fills it from a second private `Pmm` pool and `invlpg`s it before the
+retry.  `pf_entry` no longer diverts ring 3 to `pf_unhandled` — the same
+save/dispatch/`iretq` sequence now serves both CPLs, with `iretq` itself
+popping RSP/SS based on the saved CS RPL.
+
+`user_pf_demo` is the proof: a ring-3 program reads unmapped page 5 (fault
+ec=4 → read-only map → reads 0), writes unmapped page 6 (fault ec=6 → writable
+map → stores `0xCAFEBABE`), reads it back, and reports both values through
+`OP_IDENTITY`: `rdi=1` and `rdi=3405691582` (`0xCAFEBABE`), then exits.
+`mise run user-pf-test` reproduces it.  16 host tests cover the policy;
+6 cover the TSS layout and descriptor.
+
+One subtlety worth keeping: the demo places both faults *before* any
+syscall.  A fault immediately after `sysretq` shows a CS/SS restore problem
+that is a separate boundary issue, not a demand-paging bug — it is deliberately
+not hidden by the demo.
+
+---
+
+## XXIII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 
