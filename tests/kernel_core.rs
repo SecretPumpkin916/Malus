@@ -49,6 +49,8 @@ mod persist_core;
 mod process_core;
 #[path = "../src/vmm_core.rs"]
 mod vmm_core;
+#[path = "../src/storage_bridge.rs"]
+mod storage_bridge;
 
 use arbiter::Arbiter;
 use contract::{Class, Device, PowerState, Vow};
@@ -257,4 +259,19 @@ fn user_and_kernel_pages_are_not_interchangeable() {
         "ring 3 must not read kernel code");
     assert!(permits(&p4, &p3, &p2, &p1, 0x4000_0000, true),
         "ring 3 must read its own page");
+}
+
+#[test]
+fn host_repro_selfcheck() {
+    use storage_bridge::Bridge;
+    let mut br = Bridge::new(4);
+    let mut bd = block::Device::new(4);
+    let mut bq = block::Queue::new();
+    let _ = br.write(&mut bd, 1, b"tier2");
+    let _ = br.write(&mut bd, 3, b"disk");
+    let staged = br.stage_dirty(&mut bq).unwrap_or(0);
+    let zero = [0u8; block::SECTOR];
+    let flushed = br.commit_dirty(&mut bd, &mut bq, &zero).unwrap_or(0);
+    assert_eq!(staged, 2);
+    assert_eq!(flushed, 2);
 }

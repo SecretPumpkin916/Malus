@@ -27,6 +27,7 @@ mod pmm_core;
 mod persist_core;
 mod process_core;
 mod vmm_core;
+mod storage_bridge;
 mod identity;
 mod idt;
 mod int_asm;
@@ -303,8 +304,20 @@ fn self_check() -> Arbiter {
         let mut vm = vmm_core::Vmm::new();
         let _ = vm.map(1, 42);
         let _ = vm.handle_fault(2, 43);
-        println!("[tier2] heap_frees={} pmm_free={} snapshot={} bytes procs={} forks={} pf={}",
-                    heap::frees(), pm.free_count(), len, pt.live, pt.forks, vm.faults);
+        // Device is ~32 KiB (64 sectors x 512B) — too large for the boot
+        // stack.  Kernel self-check covers the lightweight state machine
+        // (dirty bitmap + staging); host tests cover device I/O + snapshots.
+        use storage_bridge::Bridge;
+        let mut br = Bridge::new(4);
+        let mut bq = block::Queue::new();
+        let _ = br.mark_dirty(1);
+        let _ = br.mark_dirty(3);
+        let staged = br.stage_dirty(&mut bq).unwrap_or(0);
+        let dirty = br.dirty_count();
+        let pending = bq.pending();
+        let _ = bq.next();
+        println!("[tier2] heap_frees={} pmm_free={} snapshot={} bytes procs={} forks={} pf={} staged={} dirty={} pending={}",
+                    heap::frees(), pm.free_count(), len, pt.live, pt.forks, vm.faults, staged, dirty, pending);
             }
         }
     }

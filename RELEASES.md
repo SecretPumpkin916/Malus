@@ -1,4 +1,4 @@
-# Malus 0.3.0 "Fuji"
+# Malus 0.4.0 "Fuji"
 
 Complete-system release: real process lifecycle, paging policy and shell integration. A standalone, pure-Rust x86_64 kernel that boots from
 both BIOS and UEFI media, enforces a hardware privilege boundary, and ships a
@@ -32,10 +32,11 @@ filesystem-backed interactive shell.
 - Bounded process table with fork/exec/wait/exit and parent-child reaping
 - Demand-paging policy: faults, swap-out, copy-on-write accounting
 - Syscalls fork/exec/wait/yield; shell commands ps and fork
+- Storage bridge: dirty-sector tracking, incremental commit staging, snapshot restore
 
 ## Verification
 
-146 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
+179 host-side tests pass across contracts, KPI, paging, TSS, VFS, block,
 ELF and syscall modules plus a 53-case integration suite. Every kernel
 variant compiles; naming invariants and the build audit are green.
 

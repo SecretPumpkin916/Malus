@@ -384,7 +384,26 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 
 ---
 
-## XV. Roadmap
+## XV. Storage bridge (verified)
+
+`storage_bridge.rs` connects the block device to the snapshot codec:
+
+- Dirty bitmap per sector, so `stage_dirty` queues only changed sectors —
+  the exact workload a future virtio-blk backend would flush on commit.
+- `commit_dirty` consumes an already-staged queue (call `stage_dirty` first)
+  and clears the bits.  A bug where it staged internally as well caused a
+  duplicate-stage panic; host tests caught it.
+- `snapshot` / `restore` round-trip through the versioned MALUSFS1 codec,
+  refusing corrupt images by checksum.  Host tests cover device I/O.
+- Kernel self-check only exercises the lightweight state machine: `Device`
+  is 32 KiB (64 x 512B sectors) on the stack, which blew the boot stack and
+  hung startup.  Large devices belong on the heap or in a real driver.
+
+179 host tests pass; boot self-check prints `[tier2] ... staged=2 dirty=2 pending=2`.
+
+---
+
+## XVI. Roadmap
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
@@ -400,7 +419,7 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 
 ---
 
-## XVI. In One Sentence
+## XVII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 
