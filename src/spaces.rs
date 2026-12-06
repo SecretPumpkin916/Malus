@@ -68,6 +68,29 @@ impl Space {
         true
     }
 
+    /// Map one arbitrary 4 KiB user page into this space.  Called by the ELF
+    /// exec path to install PT_LOAD segments at their own virtual addresses.
+    /// The caller supplies the physical frame from the PMM; permissions are
+    /// always U/S=1 so ring 3 can reach the page.
+    pub unsafe fn map_user_page(&mut self, vaddr: u64, phys: u64, writable: bool) -> bool {
+        if !self.built || vaddr & 0xFFF != 0 || phys & 0xFFF != 0 {
+            return false;
+        }
+        let p4 = Self::phys(&self.pml4);
+        let p3 = Self::phys(&self.pdpt);
+        let p2 = Self::phys(&self.pd);
+        let p1 = Self::phys(&self.pt);
+        map_4kib(&mut self.pml4.0, &mut self.pdpt.0, &mut self.pd.0, &mut self.pt.0,
+                 p3, p2, p1, phys, vaddr, true);
+        // map_4kib always sets WRITABLE; clear it for read-only code pages.
+        if !writable {
+            let idx = pt_index(vaddr);
+            self.pt.0[idx] &= !WRITABLE;
+        }
+        let _ = p4;
+        true
+    }
+
     pub fn cr3(&self) -> u64 { Self::phys(&self.pml4) }
     pub fn code_frame(&self) -> u64 { Self::phys(&self.code) }
     pub fn stack_frame(&self) -> u64 { Self::phys(&self.stack) }
@@ -77,7 +100,7 @@ impl Space {
 pub const USER_VBASE: u64 = 0x0000_0000_4000_0000;
 pub const USER_STACK_TOP: u64 = USER_VBASE + PAGE - 8;
 
-static mut SPACES: [Space; NUM_SPACES] = [
+pub static mut SPACES: [Space; NUM_SPACES] = [
     Space::new(), Space::new(),
 ];
 

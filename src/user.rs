@@ -202,6 +202,13 @@ unsafe fn copy_program(src: *const u8, end: *const u8, dst_frame: u64) -> bool {
 /// Enter ring 3.  Cross-privilege `iretq` pops all five frame words and loads
 /// the ring-3 stack.  Never returns.
 pub unsafe fn enter_user() -> ! {
+    enter_user_at(paging::user_code_vaddr())
+}
+
+/// Enter ring 3 at an arbitrary ELF entry point.  Used by the multi-segment
+/// exec path, whose entry comes from the ELF header rather than the fixed
+/// user-code base.
+pub unsafe fn enter_user_at(entry: u64) -> ! {
     extern "C" {
         fn user_jump(frame: *const UserFrame) -> !;
     }
@@ -211,7 +218,7 @@ pub unsafe fn enter_user() -> ! {
         io::raw_str("[user] space0 CR3 loaded\n");
     }
     let frame = UserFrame::new(
-        paging::user_code_vaddr(),
+        entry,
         0x18, // GDT index 3, user code; +RPL3 -> 0x1b
         paging::user_stack_top(),
         0x20, // GDT index 4, user data; +RPL3 -> 0x23

@@ -467,8 +467,9 @@ RIP-relative relocations that the flat image format does not yet resolve.
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
-2.  **UEFI + live ELF stage-2**: drop the fixed flat image and BIOS-only
-    assumption; load PT_LOAD segments directly in the stage-1.
+2.  **Bootloader live ELF stage-2**: kernel-side PT_LOAD exec is proven (§XXI);
+    move the same parser into the BIOS/UEFI stage so the kernel image itself
+    is no longer a fixed flat blob.
 2.  **Demand paging depth**: copy-on-write and per-process heap growth on top of the proven #PF repair path (§XX).
 3.  **Timer Calibration & SMP**: Convert ticks to wall time; per-core APIC timers and run queues.
 4.  **Compatibility Depth**: Validate both profiles against real userland programs, not just a call-number table.
@@ -550,7 +551,39 @@ for user processes still waits on a working TSS `ltr`.
 
 ---
 
-## XXI. In One Sentence
+## XXI. Real multi-segment ELF exec
+
+The old `elf_loader::load` flattened every PT_LOAD into one caller-supplied
+buffer — fine for `make_elf.py`'s single 512-byte image, but not a real exec
+path.  This variant parses a genuine two-segment ELF and installs each
+segment as its own page:
+
+- **`elf_map.rs`** turns segments into page-aligned tasks, splitting
+  `filesz` (copy from file) from `memsz` (zero-fill bss tail), detecting page
+  overlaps and requiring the entry point to lie in a non-writable file-backed
+  segment.  17 host tests cover cross-page segments, unaligned vaddrs,
+  separate segments, bss spans and all rejection cases.
+- **`elf_exec.rs`** allocates a frame per task from a static PMM pool, fills
+  file bytes then clears the bss tail, and calls `Space::map_user_page` to
+  install U/S=1 entries with the segment's W/R bit.  Returns the ELF's real
+  entry point for `enter_user_at`.
+- **`make_multiseg.py`** builds a 232-byte ELF with code at `0x4000_0000` (R/X)
+  and writable data at `0x4000_2000` (8 magic bytes + 248-byte bss).  A flat
+  loader physically cannot run it: the segments are 8 KiB apart.
+
+QEMU result: `segments_ok=1` (magic read from the data page, bss verified
+zero from kernel mode after `switch(0)`), then ring 3 reads the data segment,
+writes bss and prints `MULTISEG` through OP_WRITE before exiting cleanly.
+
+Two bugs worth naming: reading the data page before switching CR3 hit the
+boot identity huge page instead of the newly installed frame; and hand-encoded
+`mov rax,[0x40002000]` used `00 20 40 00` (0x00402000) instead of
+`00 20 00 40` — a byte-order slip that turned a segment read into a ring-3
+protection fault.
+
+---
+
+## XXII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 
