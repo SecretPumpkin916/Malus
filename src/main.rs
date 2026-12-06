@@ -32,6 +32,14 @@ mod elf_loader;
 mod vbe;
 #[cfg(feature = "vbe_desktop")]
 mod desktop;
+#[cfg(feature = "virtio_probe")]
+mod pci;
+#[cfg(feature = "virtio_probe")]
+mod virtqueue;
+#[cfg(feature = "virtio_probe")]
+mod virtio_blk;
+#[cfg(feature = "virtio_probe")]
+mod virtio_probe;
 mod identity;
 mod idt;
 mod int_asm;
@@ -71,17 +79,24 @@ pub extern "C" fn rust_main(magic: u64, info_ptr: u64) -> ! {
     io::console_init();
     banner(magic, info_ptr);
     let arbiter = self_check();
-    #[cfg(feature = "vbe_desktop")]
+    #[cfg(feature = "virtio_probe")]
+    {
+        let _ = arbiter;
+        let ok = virtio_probe::run();
+        println!("[virtio] probe result: {}", ok);
+        halt()
+    }
+    #[cfg(all(not(feature = "virtio_probe"), feature = "vbe_desktop"))]
     {
         let _ = arbiter;
         desktop::run();
     }
-    #[cfg(all(not(feature = "vbe_desktop"), feature = "user_demo"))]
+    #[cfg(all(not(feature = "virtio_probe"), not(feature = "vbe_desktop"), feature = "user_demo"))]
     {
         let _ = arbiter;
         user::demo();
     }
-    #[cfg(all(not(feature = "vbe_desktop"), not(feature = "user_demo")))]
+    #[cfg(all(not(feature = "virtio_probe"), not(feature = "vbe_desktop"), not(feature = "user_demo")))]
     start_preemption(arbiter)
 }
 

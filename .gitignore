@@ -10,6 +10,7 @@
 .malus-iso/
 *.flat
 *.ppm
+*.png
 
 # Editor / OS noise
 .DS_Store

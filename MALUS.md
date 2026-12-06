@@ -390,7 +390,7 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 `storage_bridge.rs` connects the block device to the snapshot codec:
 
 - Dirty bitmap per sector, so `stage_dirty` queues only changed sectors —
-  the exact workload a future virtio-blk backend would flush on commit.
+  the exact workload the virtio-blk backend (§XX) flushes on commit.
 - `commit_dirty` consumes an already-staged queue (call `stage_dirty` first)
   and clears the bits.  A bug where it staged internally as well caused a
   duplicate-stage panic; host tests caught it.
@@ -470,14 +470,56 @@ RIP-relative relocations that the flat image format does not yet resolve.
 2.  **Demand paging**: page faults, copy-on-write, per-process heap growth.
 3.  **Timer Calibration & SMP**: Convert ticks to wall time; per-core APIC timers and run queues.
 4.  **Compatibility Depth**: Validate both profiles against real userland programs, not just a call-number table.
-5.  **Persistence Depth**: On-disk superblock, journaling and snapshots; scrub silent corruption against the checksummed sectors already in place.
+5.  **Persistence Depth**: move the RAM checksummed device behind the virtio backend (§XIX), add an on-disk superblock, journaling and snapshots; wire virtio interrupts instead of polling.
 6.  **Userspace Drivers**: Registry's `UserClient` equivalent carried via capability file descriptors; driver faults don't crash the kernel.
 7.  **Formal Slices**: Machine-checked proofs for scheduling invariants, capability propagation, and the power state machine—rather than full-kernel verification.
 8.  **Cultivar Releases**: Granny Smith (preemption) → Honeycrisp (isolation) → Pippin (persistence).
 
 ---
 
-## XIX. In One Sentence
+## XIX. Real virtio-blk disk I/O (verified under QEMU)
+
+The storage stack now talks to a real disk, not just RAM sectors.  Three
+layers, each host-testable on its own:
+
+- **`pci.rs`** scans bus 0 through configuration-space ports `0xCF8/0xCFC`.
+  The scan algorithm sits behind a `Config` trait, so a fake bus verifies
+  discovery, BAR decoding and bus-master enable without hardware.
+- **`virtqueue.rs`** owns the split-virtqueue layout.  The subtle part:
+  legacy virtio PCI aligns the used ring to a **4096-byte boundary** —
+  with 256 descriptors the descriptor table and avail ring occupy the first
+  page and the used ring starts at `0x2000`.  Placing used immediately after
+  avail yields an ISR that fires while the used index stays zero.  10 host
+  tests cover alignment, descriptor chains, publish and reap.
+- **`virtio_blk.rs`** encodes the request header, the three-descriptor chain
+  (header / data / status) and the initialisation state machine over a
+  `Regs` trait.  `IoRegs` uses BAR0 port I/O in the kernel; a fake register
+  file replays the status sequence on the host.
+
+`virtio_probe.rs` ties them together with one static 16 KiB DMA page:
+legacy virtio takes a guest page-frame number, and the boot stub's identity
+map makes virtual addresses equal physical ones below 1 GiB.  The probe
+writes `MALUS-VIRTIO-BLK-OK` to LBA 42, reads it back and checks the bytes.
+
+Verified with `mise run virtio-test`:
+
+```text
+[virtio] found virtio-blk at 00:04.0 bar0=0x0000c000 io=true
+[virtio] device capacity: 2048 sectors (1024 KiB)
+[virtio] write lba=42 len=19 -> Ok(19)
+[virtio] read  lba=42 -> Ok(512)
+[virtio] data='MALUS-VIRTIO-BLK-OK'
+[virtio] round-trip: true
+```
+
+After the VM exits, the host-side raw image also contains the payload at
+byte offset `42 * 512` — the write really reached the disk.  Requests are
+synchronous (poll the used ring); interrupts and scheduler integration are
+deliberate next steps.
+
+---
+
+## XX. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

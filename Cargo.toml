@@ -28,6 +28,7 @@ vintner = { path = "../../Vintner", optional = true }
 [features]
 default = []
 vbe_desktop = ["dep:cider", "dep:vintner"]
+virtio_probe = []
 user_demo = []
 user_fault_demo = ["user_demo"]
 space_demo = ["user_demo"]
