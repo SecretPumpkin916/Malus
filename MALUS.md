@@ -616,14 +616,54 @@ map → stores `0xCAFEBABE`), reads it back, and reports both values through
 `mise run user-pf-test` reproduces it.  16 host tests cover the policy;
 6 cover the TSS layout and descriptor.
 
-One subtlety worth keeping: the demo places both faults *before* any
-syscall.  A fault immediately after `sysretq` shows a CS/SS restore problem
-that is a separate boundary issue, not a demand-paging bug — it is deliberately
-not hidden by the demo.
+At first the demo placed both faults *before* any syscall because a fault
+immediately after `sysretq` died with CS/SS swapped — `IP=0023` (a data
+descriptor in CS!) and `SP=001b`.  That boundary issue is now fixed too, in
+§XXIII.  The demo deliberately faults once on each side of a syscall so the
+regression stays caught.
 
 ---
 
-## XXIII. In One Sentence
+## XXIII. SYSRETQ segment order: the +16/+8 rule
+
+The ring-3 entry path uses `iretq`, whose frame carries explicit CS and SS
+values.  The syscall return path uses `sysretq`, which *derives* them from
+`STAR[63:48]`.  We had implemented the 32-bit compatibility-mode rule
+(`CS = base + 8`, `SS = base + 16`) and laid out the GDT with user code at
+index 3 (`0x1b`) and user data at index 4 (`0x23`).  With `STAR[63:48]=0x10`,
+a real 64-bit `sysretq` therefore loaded:
+
+```
+CS = 0x10 + 16 = 0x23   -> GDT index 4 = USER DATA (not executable!)
+SS = 0x10 + 8  = 0x1b   -> GDT index 3 = USER CODE
+```
+
+QEMU's `-d int` caught it precisely: after the first syscall, the next #PF
+arrived with `IP=0023:0x40000022` and `SP=001b:0x40004ff8`; the descriptor
+cache showed `CS = 0023 ... CS64` and `SS = 001b ... DS`.  The selectors had
+been swapped by the return path.  A subsequent `iretq` from that state raised
+#GP(0x20) in the kernel.
+
+The fix has two halves:
+
+1. **GDT order** — user **data** moves to index 3 (`0x18`) and user **code**
+   to index 4 (`0x20`) in `boot.rs`.  This is the canonical SYSRETQ-friendly
+   layout; it also matches what a syscall's `STAR[47:32]=0x08` requires.
+2. **STAR base** — `STAR[63:48] = 0x13`, i.e. the user-DS selector minus 8.
+   Intel forces RPL 3 onto the derived SS while AMD copies it from the base;
+   picking a base that already carries RPL 3 makes both agree on `SS=0x1b`
+   and `CS=0x23`.
+
+`gdt_core.rs` now owns the derivation (`sysret_selectors`, `USER_CS/SS`,
+`SYSRET_BASE`) with compile-time asserts and 5 host tests, including one that
+reproduces the old layout and proves the assertion would have failed.  The
+user-paging demo was changed back to fault **before and after** a syscall;
+`mise run user-pf-test` now exercises both `iretq` and `sysretq` segment
+restore in one run.  Host suite: 260 tests green.
+
+---
+
+## XXIV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

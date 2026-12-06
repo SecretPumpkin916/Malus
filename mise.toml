@@ -73,6 +73,8 @@ rustc --test --edition 2021 src/paging_core.rs -o /tmp/malus-paging-test
 /tmp/malus-paging-test --test-threads=1
 rustc --test --edition 2021 src/tss_core.rs -o /tmp/malus-tss-test
 /tmp/malus-tss-test --test-threads=1
+rustc --test --edition 2021 src/gdt_core.rs -o /tmp/malus-gdt-test
+/tmp/malus-gdt-test --test-threads=1
 rustc --test --edition 2021 src/vfs_core.rs -o /tmp/malus-vfs-test
 /tmp/malus-vfs-test --test-threads=1
 rustc --test --edition 2021 src/block.rs -o /tmp/malus-block-test

@@ -21,6 +21,7 @@ mod compat;
 mod contract;
 mod domain;
 mod gate;
+mod gdt_core;
 mod heap;
 mod heap_core;
 mod pmm_core;

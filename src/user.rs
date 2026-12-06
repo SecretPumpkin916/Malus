@@ -17,10 +17,9 @@ const MSR_SFMASK: u32 = 0xC0000084;
 const MSR_GS_BASE: u32 = 0xC0000101;
 const MSR_KERNEL_GS_BASE: u32 = 0xC0000102;
 
-const KERNEL_CS: u64 = 0x08;
-// sysretq (AMD APM): CS = STAR[63:48] + 8, SS = STAR[63:48] + 16, with RPL 3.
-// 0x10 -> CS 0x1b (user code, RPL 3), SS 0x23 (user data, RPL 3).
-const USER_CS_BASE: u64 = 0x10;
+// SYSRETQ selector arithmetic lives in `gdt_core` with host tests so a GDT
+// reorder cannot silently swap CS/SS again.
+use crate::gdt_core::{KERNEL_CS, SYSRET_BASE, USER_CS, USER_SS};
 
 static USER_SYSCALLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
@@ -40,7 +39,7 @@ unsafe fn wrmsr(msr: u32, value: u64) {
 /// Program the syscall transfer and the GS-based stack switch.
 pub unsafe fn init_syscall() {
     extern "C" { fn syscall_entry(); }
-    wrmsr(MSR_STAR, (USER_CS_BASE << 48) | (KERNEL_CS << 32));
+    wrmsr(MSR_STAR, (SYSRET_BASE << 48) | (KERNEL_CS << 32));
     wrmsr(MSR_LSTAR, syscall_entry as usize as u64);
     wrmsr(MSR_SFMASK, 1 << 9); // clear IF on entry: no re-entry before stack switch
 
@@ -226,9 +225,9 @@ pub unsafe fn enter_user_at(entry: u64) -> ! {
     }
     let frame = UserFrame::new(
         entry,
-        0x18, // GDT index 3, user code; +RPL3 -> 0x1b
+        USER_CS & !3, // GDT index 4, user code; +RPL3 -> 0x23
         paging::user_stack_top(),
-        0x20, // GDT index 4, user data; +RPL3 -> 0x23
+        USER_SS & !3, // GDT index 3, user data; +RPL3 -> 0x1b
     );
     ENTERED.store(true, core::sync::atomic::Ordering::Relaxed);
     user_jump(&frame)

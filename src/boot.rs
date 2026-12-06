@@ -88,8 +88,13 @@ long_mode_entry:
      * 0x00 null
      * 0x08 kernel code (DPL 0)
      * 0x10 kernel data (DPL 0)
-     * 0x18 user code   (DPL 3, L=1)  -> selector 0x1b
-     * 0x20 user data   (DPL 3)       -> selector 0x23
+     * 0x18 user data   (DPL 3)       -> selector 0x1b
+     * 0x20 user code   (DPL 3, L=1)  -> selector 0x23
+     *
+     * Order is forced by SYSRETQ: in 64-bit mode it loads CS from
+     * STAR[63:48]+16 and SS from STAR[63:48]+8.  With STAR[63:48]=0x13
+     * (user-DS selector 0x1b minus 8, so AMD keeps SS RPL=3) that means
+     * CS=0x23 and SS=0x1b -- user CODE must be at index 4, DATA at 3.
      * The DPL 3 descriptors make the hardware boundary real: a ring-3
      * instruction cannot read kernel memory or issue privileged ops. */
     .section .data, "aw"
@@ -99,8 +104,8 @@ gdt:
     .quad 0x0000000000000000
     .quad 0x00AF9A000000FFFF   /* 0x08: kernel code */
     .quad 0x00AF92000000FFFF   /* 0x10: kernel data */
-    .quad 0x00AFFA000000FFFF   /* 0x18: user code, DPL 3 */
-    .quad 0x00AFF2000000FFFF   /* 0x20: user data, DPL 3 */
+    .quad 0x00AFF2000000FFFF   /* 0x18: user data, DPL 3 */
+    .quad 0x00AFFA000000FFFF   /* 0x20: user code, DPL 3, L=1 */
     .quad 0                    /* 0x28: spare */
     .quad 0                    /* 0x30: TSS low half (filled at runtime) */
     .quad 0                    /* 0x38: TSS high half */

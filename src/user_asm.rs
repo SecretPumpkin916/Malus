@@ -163,21 +163,20 @@ user_program_b_end:
     .global user_demand_program
     .type user_demand_program, @function
 user_demand_program:
-    /* Keep both faults before any syscall: a fault immediately after
-     * sysretq exercises a separate CS/SS restore path we are not testing. */
+    /* Deliberately fault after a syscall: SYSRETQ restores CS/SS from STAR
+     * (+16/+8 in 64-bit mode), a different path from IRETQ's frame.  Keeping
+     * one fault on each side of the syscall catches a swapped GDT layout. */
     movq 0x40005000, %r9           /* fault #1: read unmapped page 5 -> 0 */
     addq $1, %r9                   /* expect 0 -> report 1 */
-
-    movabsq $0xCAFEBABE, %r8
-    movq %r8, 0x40006000           /* fault #2: write unmapped page 6 */
-    movq 0x40006000, %r12          /* read back the same page, no fault */
 
     movq %r9, %rdi                 /* report fault #1 result = 1 */
     movq $2, %rax                  /* OP_IDENTITY: kernel prints rdi */
     syscall
 
-    /* The magic was read into RDI before the call; rdi is caller-saved by
-     * the syscall ABI, so stash it in r12 and report it in a second call. */
+    movabsq $0xCAFEBABE, %r8
+    movq %r8, 0x40006000           /* fault #2 AFTER syscall: write page 6 */
+    movq 0x40006000, %r12          /* read back the same page, no fault */
+
     movq %r12, %rdi
     movq $2, %rax
     syscall

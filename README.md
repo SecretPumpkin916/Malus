@@ -60,6 +60,8 @@ mise run check   # Naming invariants + compilation audit
 
 **TSS active**: the 64-bit TSS descriptor follows SDM Figure 4-10 and the image is `packed` so RSP0 sits at byte offset 4 (plain `repr(C)` inserts padding and turns a ring-3 interrupt into #SS→#DF). `ltr` loads selector 0x30 successfully; ring-3 exceptions now arrive on the dedicated ring-0 stack.
 
+**SYSRETQ segment order fixed**: in 64-bit mode `sysretq` loads CS from `STAR[63:48]+16` and SS from `STAR[63:48]+8` (the reverse of the 32-bit compatibility rule we had assumed). The GDT now places user **data** at index 3 (`0x1b`) and user **code** at index 4 (`0x23`), with `STAR[63:48]=0x13` so AMD keeps SS RPL=3 too. `gdt_core.rs` holds the derivation with 5 host tests and compile-time asserts; the user-paging demo now faults on *both* sides of a syscall to catch regressions.
+
 **Storage stack**: a VFS with grant-checked paths over a checksummed block device. The boot self-check creates a file, writes through the request queue, reads it back, refuses an unauthorised write, resolves the path, and detects an injected sector corruption — all printed as `[vfs] ...` and asserted. See MALUS.md §X.
 
 **ELF, syscalls & ISO**: `elf_demo` loads a real ELF64 image into ring 3; the user program opens a file, reads it, writes it to stdout and exits through the syscall ABI. `malus.iso` is a bootable El Torito image built without GRUB or external ISO tools — a 512-byte stage-1 bootloader reads a pre-linked kernel via CHS, enters unreal mode, and jumps to 32-bit entry. `mise run build-iso` / `run-iso` build and boot it. QEMU from the ISO ran 9712 ticks / 1621 switches with zero faults.
