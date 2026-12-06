@@ -66,6 +66,33 @@ pub unsafe fn prepare_user() -> bool {
         io::raw_str("[user] install_user_page FAILED\n");
         return false;
     }
+    #[cfg(feature = "disk_exec")]
+    {
+        // A genuine ELF64 program image, produced by tools/make_elf.py from
+        // programs/hello.s and embedded at build time.  This exercises the
+        // exact same loader path a disk-loaded binary will use once the
+        // kernel has an ISO9660 reader.
+        static HELLO_ELF: &[u8] = include_bytes!(
+            "../../../Maluk/programs/hello.elf");
+        if !paging::install_user_page() {
+            io::raw_str("[user] user-page setup failed\n");
+            return false;
+        }
+        let dst = paging::user_code_frame() as *mut u8;
+        let page = core::ptr::slice_from_raw_parts_mut(dst, 4096);
+        let loaded = match crate::elf_loader::load(
+            HELLO_ELF, paging::user_code_vaddr(), &mut *page) {
+            Ok(l) => l,
+            Err(_) => { io::raw_str("[user] ELF load failed\n"); return false; }
+        };
+        io::raw_str("[user] ELF program loaded: bytes=");
+        io::raw_u64(loaded.bytes as u64);
+        io::raw_str(" entry=+0x");
+        io::raw_u64(loaded.entry);
+        io::raw_byte(b'\n');
+        return true;
+    }
+
     #[cfg(feature = "elf_demo")]
     {
         extern "C" { fn user_syscall_program(); fn user_syscall_program_end(); }

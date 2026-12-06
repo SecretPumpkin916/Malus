@@ -275,3 +275,6 @@ fn host_repro_selfcheck() {
     assert_eq!(staged, 2);
     assert_eq!(flushed, 2);
 }
+
+#[path = "../src/elf_loader.rs"]
+mod elf_loader;

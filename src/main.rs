@@ -28,6 +28,7 @@ mod persist_core;
 mod process_core;
 mod vmm_core;
 mod storage_bridge;
+mod elf_loader;
 mod identity;
 mod idt;
 mod int_asm;

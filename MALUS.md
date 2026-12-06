@@ -421,7 +421,29 @@ framebuffer, which sidesteps VGA plane mechanics entirely.
 
 ---
 
-## XVII. Roadmap
+## XVII. ELF program execution (verified)
+
+`elf_loader.rs` turns ELF64 bytes into a runnable image: parses PT_LOAD
+segments via `elf_core`, rebases vaddr to a caller-supplied destination and
+validates the entry point.  7 host tests.
+
+`tools/make_elf.py` (in the Maluk repo) assembles `programs/hello.s` with
+clang into a genuine ET_EXEC image at 0x4000_0000.  The `disk_exec` feature
+embeds that ELF and loads it through `elf_loader` — the exact path a
+disk-loaded binary will use once an ISO9660 reader exists.  Verified in QEMU:
+
+```
+[user] ELF program loaded: bytes=62 entry=+0x0
+[user] entering ring 3 via iretq
+hello from Maluk
+```
+
+`mise run hello` reproduces it.  Note: `sysinfo.s` has cross-section
+RIP-relative relocations that the flat image format does not yet resolve.
+
+---
+
+## XVIII. Roadmap
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
@@ -437,7 +459,7 @@ framebuffer, which sidesteps VGA plane mechanics entirely.
 
 ---
 
-## XVIII. In One Sentence
+## XIX. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

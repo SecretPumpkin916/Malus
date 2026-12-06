@@ -98,7 +98,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -114,3 +114,11 @@ run = "cargo clean && rm -rf target-user target-space target-fault && rm -f /tmp
 description = "Check, test and boot"
 depends = ["check", "test", "run"]
 
+
+[tasks.hello]
+description = "Boot a real ELF user program (hello) from ring 3"
+run = """
+CARGO_TARGET_DIR=target-exec cargo build --features disk_exec,shell_demo
+qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -serial stdio -kernel target-exec/x86_64-malus/debug/malus
+"""
