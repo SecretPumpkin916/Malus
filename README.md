@@ -72,6 +72,8 @@ mise run check   # Naming invariants + compilation audit
 
 **Storage bridge**: `storage_bridge.rs` adds dirty-sector tracking, incremental commit staging and snapshot restore on top of the checksummed block device — the policy layer for a future virtio-blk driver. 179 host tests.
 
+**Real ELF programs**: `mise run hello` and `mise run sysinfo` boot a genuine ET_EXEC image in ring 3 via the ELF loader. Cross-section RIP-relative relocations resolved.
+
 **Graphical desktop (experimental)**: `gfx_core.rs` provides a host-tested 8-bit window manager (canvas primitives, focus/Z-order, hit-testing); `gfx_vga.rs` drives VGA mode 13h directly from protected mode. Framebuffer colours verified, but QEMU renders stripes — the VGA timing needs work. `mise run desktop` to see it.
 
 **Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

@@ -29,5 +29,6 @@ space_demo = ["user_demo"]
 elf_demo = ["user_demo"]
 shell_demo = ["user_demo"]
 disk_exec = ["user_demo"]
+sysinfo_exec = ["disk_exec"]
 
 [workspace]

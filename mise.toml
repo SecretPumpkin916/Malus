@@ -122,3 +122,11 @@ CARGO_TARGET_DIR=target-exec cargo build --features disk_exec,shell_demo
 qemu-system-x86_64 -m 128M -display none -no-reboot \
   -serial stdio -kernel target-exec/x86_64-malus/debug/malus
 """
+
+[tasks.sysinfo]
+description = "Boot sysinfo: ELF program using OP_IDENTITY/OP_UPTIME/OP_WRITE"
+run = """
+CARGO_TARGET_DIR=target-exec cargo build --features sysinfo_exec,shell_demo
+qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -serial stdio -kernel target-exec/x86_64-malus/debug/malus
+"""

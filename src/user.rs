@@ -72,6 +72,10 @@ pub unsafe fn prepare_user() -> bool {
         // programs/hello.s and embedded at build time.  This exercises the
         // exact same loader path a disk-loaded binary will use once the
         // kernel has an ISO9660 reader.
+        #[cfg(feature = "sysinfo_exec")]
+        static HELLO_ELF: &[u8] = include_bytes!(
+            "../../../Maluk/programs/sysinfo.elf");
+        #[cfg(not(feature = "sysinfo_exec"))]
         static HELLO_ELF: &[u8] = include_bytes!(
             "../../../Maluk/programs/hello.elf");
         if !paging::install_user_page() {
