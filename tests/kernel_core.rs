@@ -51,8 +51,6 @@ mod process_core;
 mod vmm_core;
 #[path = "../src/storage_bridge.rs"]
 mod storage_bridge;
-#[path = "../src/gfx_core.rs"]
-mod gfx_core;
 
 use arbiter::Arbiter;
 use contract::{Class, Device, PowerState, Vow};
