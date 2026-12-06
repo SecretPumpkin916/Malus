@@ -403,7 +403,25 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 
 ---
 
-## XVI. Roadmap
+## XVI. Graphical desktop (experimental)
+
+`gfx_core.rs` is a complete, host-tested 8-bit desktop engine: canvas
+primitives (rect/line), overlapping windows with focus/Z-order/minimise,
+hit-testing and a full repaint path — 8 tests, all passing.
+
+`gfx_vga.rs` is the experimental backend.  We enter at 32-bit protected mode
+with no real-mode BIOS, so VBE (int 0x10) is unavailable; VGA mode 13h is
+programmed directly over I/O ports instead.  Framebuffer writes are verified
+(QEMU screendump shows the correct wallpaper/window/title colours), but the
+current VGA timing/plane setup renders **vertical stripes**.  `mise run desktop`
+boots the variant.  This is a foundation, not a finished desktop.
+
+The clean fix is a bootloader-stage VBE mode set producing a linear
+framebuffer, which sidesteps VGA plane mechanics entirely.
+
+---
+
+## XVII. Roadmap
 
 1.  **Activate the TSS**: make `ltr` accepted by the target so a user-mode
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
@@ -419,7 +437,7 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 
 ---
 
-## XVII. In One Sentence
+## XVIII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

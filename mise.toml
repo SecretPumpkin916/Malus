@@ -98,7 +98,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-desktop --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -113,3 +113,11 @@ run = "cargo clean && rm -rf target-user target-space target-fault && rm -f /tmp
 [tasks.all]
 description = "Check, test and boot"
 depends = ["check", "test", "run"]
+
+[tasks.desktop]
+description = "Boot the experimental mode13h graphical desktop variant"
+run = """
+CARGO_TARGET_DIR=target-desktop cargo build --features desktop_demo
+qemu-system-x86_64 -m 128M -no-reboot -display none \
+  -kernel target-desktop/x86_64-malus/debug/malus -serial stdio
+"""

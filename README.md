@@ -46,6 +46,7 @@ mise run check   # Naming invariants + compilation audit
 | `src/process_core.rs` | Bounded process table: fork/exec/wait/exit state machine |
 | `src/vmm_core.rs` | Demand-paging policy: faults, swap, COW |
 | `src/storage_bridge.rs` | Dirty-sector tracking + snapshot/restore policy |
+| `src/gfx_core.rs` / `gfx_vga.rs` | 8-bit desktop engine + experimental VGA mode 13h backend |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
@@ -70,5 +71,7 @@ mise run check   # Naming invariants + compilation audit
 **Processes and paging**: `process_core.rs` gives real fork/exec/wait/exit lifecycle, `vmm_core.rs` models demand faults, swap and COW, and syscalls 9–12 expose fork/exec/wait/yield to ring 3. The shell has `ps` and `fork` commands. 146 host tests.
 
 **Storage bridge**: `storage_bridge.rs` adds dirty-sector tracking, incremental commit staging and snapshot restore on top of the checksummed block device — the policy layer for a future virtio-blk driver. 179 host tests.
+
+**Graphical desktop (experimental)**: `gfx_core.rs` provides a host-tested 8-bit window manager (canvas primitives, focus/Z-order, hit-testing); `gfx_vga.rs` drives VGA mode 13h directly from protected mode. Framebuffer colours verified, but QEMU renders stripes — the VGA timing needs work. `mise run desktop` to see it.
 
 **Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

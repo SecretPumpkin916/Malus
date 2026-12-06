@@ -28,5 +28,6 @@ user_fault_demo = ["user_demo"]
 space_demo = ["user_demo"]
 elf_demo = ["user_demo"]
 shell_demo = ["user_demo"]
+desktop_demo = []
 
 [workspace]

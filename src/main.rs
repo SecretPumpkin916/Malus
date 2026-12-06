@@ -28,6 +28,8 @@ mod persist_core;
 mod process_core;
 mod vmm_core;
 mod storage_bridge;
+mod gfx_core;
+mod gfx_vga;
 mod identity;
 mod idt;
 mod int_asm;
@@ -382,6 +384,24 @@ fn start_preemption(arbiter: Arbiter) -> ! {
         runtime::Runtime::prepare(id, actor_thunk as usize as u64);
     }
     runtime::Runtime::get().current = Some(1);
+
+    // ---- graphical desktop (opt-in: text console dies after mode 13h) ----
+    #[cfg(feature = "desktop_demo")]
+    {
+        use gfx_core::{Desktop, Rect, colour};
+        let mut desk = Desktop::new();
+        let _ = desk.open(b"System", Rect::new(20, 24, 130, 80), colour::BLACK);
+        let _ = desk.open(b"Files", Rect::new(170, 40, 130, 90), colour::BLUE);
+        let _ = desk.open(b"About", Rect::new(60, 110, 200, 70), colour::MAGENTA);
+        desk.focus(3).unwrap_or(());
+        unsafe {
+            gfx_vga::set_mode_13h();
+            gfx_vga::paint(&mut desk);
+        }
+        println!("[desktop] mode13h 320x200 windows={} draws={}",
+                 desk.count, desk.draws);
+        halt();
+    }
 
     println!("[sched]  preemptive loop started: vector={:#04x}", idt::TIMER_VECTOR);
 
