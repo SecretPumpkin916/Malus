@@ -21,8 +21,13 @@ opt-level = 2
 lto = true
 debug = false
 
+[dependencies]
+cider = { path = "../../Cider", optional = true }
+vintner = { path = "../../Vintner", optional = true }
+
 [features]
 default = []
+vbe_desktop = ["dep:cider", "dep:vintner"]
 user_demo = []
 user_fault_demo = ["user_demo"]
 space_demo = ["user_demo"]

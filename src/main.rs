@@ -29,6 +29,9 @@ mod process_core;
 mod vmm_core;
 mod storage_bridge;
 mod elf_loader;
+mod vbe;
+#[cfg(feature = "vbe_desktop")]
+mod desktop;
 mod identity;
 mod idt;
 mod int_asm;
@@ -68,12 +71,17 @@ pub extern "C" fn rust_main(magic: u64, info_ptr: u64) -> ! {
     io::console_init();
     banner(magic, info_ptr);
     let arbiter = self_check();
-    #[cfg(feature = "user_demo")]
+    #[cfg(feature = "vbe_desktop")]
+    {
+        let _ = arbiter;
+        desktop::run();
+    }
+    #[cfg(all(not(feature = "vbe_desktop"), feature = "user_demo"))]
     {
         let _ = arbiter;
         user::demo();
     }
-    #[cfg(not(feature = "user_demo"))]
+    #[cfg(all(not(feature = "vbe_desktop"), not(feature = "user_demo")))]
     start_preemption(arbiter)
 }
 

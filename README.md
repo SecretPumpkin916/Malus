@@ -46,7 +46,7 @@ mise run check   # Naming invariants + compilation audit
 | `src/process_core.rs` | Bounded process table: fork/exec/wait/exit state machine |
 | `src/vmm_core.rs` | Demand-paging policy: faults, swap, COW |
 | `src/storage_bridge.rs` | Dirty-sector tracking + snapshot/restore policy |
-| `src/gfx_core.rs` / `gfx_vga.rs` | 8-bit desktop engine + experimental VGA mode 13h backend |
+| `src/vbe.rs` / `src/desktop.rs` | VBE linear framebuffer decode + Vintner desktop handoff |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
@@ -74,6 +74,6 @@ mise run check   # Naming invariants + compilation audit
 
 **Real ELF programs**: `mise run hello` and `mise run sysinfo` boot a genuine ET_EXEC image in ring 3 via the ELF loader. Cross-section RIP-relative relocations resolved.
 
-**Graphical desktop (experimental)**: `gfx_core.rs` provides a host-tested 8-bit window manager (canvas primitives, focus/Z-order, hit-testing); `gfx_vga.rs` drives VGA mode 13h directly from protected mode. Framebuffer colours verified, but QEMU renders stripes — the VGA timing needs work. `mise run desktop` to see it.
+**Graphical desktop (VBE, verified)**: the graphics stack lives outside the kernel — Cider (library) and Vintner (desktop app). The BIOS stage-1 sets VBE mode 0x105 (1024x768x8bpp linear) in real mode and publishes the framebuffer geometry at 0x5000; `vbe.rs` parses it and `desktop.rs` paints a Vintner shell into it. `mise run desktop-shot` boots the ISO and captures `desktop.ppm` — clean windows, no VGA plane stripes.
 
-**Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. Only COM1 serial output. There is no SMP, demand paging, persistent storage, or userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.
+**Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. COM1 serial is the primary console; the `vbe_desktop` variant paints a Vintner desktop to a VBE linear framebuffer. There is no SMP, demand paging, persistent storage, or dynamic userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

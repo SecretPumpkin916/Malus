@@ -7,8 +7,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-echo "[iso] building kernel ELF"
-cargo build
+# KERNEL_ELF lets a feature-flavoured build (e.g. target-vbe/.../malus with
+# vbe_desktop) be packaged without disturbing the default kernel.  The
+# default path keeps the plain `cargo build` behaviour.
+KERNEL_ELF="${KERNEL_ELF:-target/x86_64-malus/debug/malus}"
+if [ "$KERNEL_ELF" = "target/x86_64-malus/debug/malus" ]; then
+    echo "[iso] building kernel ELF"
+    cargo build
+else
+    echo "[iso] using kernel ELF: $KERNEL_ELF"
+fi
+[ -f "$KERNEL_ELF" ] || { echo "[iso] kernel ELF missing: $KERNEL_ELF"; exit 1; }
 
 CLANG="${CLANG:-clang}"
 # Prefer tools already on PATH (CI), fall back to the rustup toolchain (macOS).
@@ -31,7 +40,7 @@ cd "$ROOT"
 
 echo "[iso] emitting flat kernel image (needed by the UEFI app)"
 python3 tools/boot/make_iso.py \
-    target/x86_64-malus/debug/malus \
+    "$KERNEL_ELF" \
     tools/boot/bootloader.bin /tmp/malus-bios-only.iso >/dev/null
 cp /tmp/.malus-iso/kernel.flat tools/uefi/src/kernel.flat
 
@@ -43,7 +52,7 @@ python3 tools/boot/make_uefi_img.py \
 
 echo "[iso] packing dual-boot El Torito ISO"
 python3 tools/boot/make_iso.py \
-    target/x86_64-malus/debug/malus \
+    "$KERNEL_ELF" \
     tools/boot/bootloader.bin \
     malus.iso \
     /tmp/malus-uefi.img

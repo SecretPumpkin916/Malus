@@ -3,5 +3,20 @@
 version = 4
 
 [[package]]
+name = "cider"
+version = "0.1.0"
+
+[[package]]
 name = "malus"
 version = "0.1.0"
+dependencies = [
+ "cider",
+ "vintner",
+]
+
+[[package]]
+name = "vintner"
+version = "0.1.0"
+dependencies = [
+ "cider",
+]

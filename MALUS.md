@@ -302,7 +302,8 @@ USB stick; if it fails, the serial log will tell us exactly where.
 
 **Boundary**: stage-1 assumes a fixed entry (0x200014) and a BIOS; the UEFI
 app assumes a fixed `long_mode_entry` (0x200084).  Both carry a pre-linked
-image, not a live ELF loader.  Only COM1 serial output.
+image, not a live ELF loader.  Output is COM1 serial; the `vbe_desktop`
+variant additionally paints a Vintner desktop to the VBE framebuffer.
 
 ---
 
@@ -403,21 +404,38 @@ The tier-2 skeleton now has lifecycle logic, not just data structures:
 
 ---
 
-## XVI. Graphical desktop (experimental)
+## XVI. Graphical desktop (VBE linear framebuffer, verified)
 
-`gfx_core.rs` is a complete, host-tested 8-bit desktop engine: canvas
-primitives (rect/line), overlapping windows with focus/Z-order/minimise,
-hit-testing and a full repaint path — 8 tests, all passing.
+The graphics stack lives outside the kernel, in two sibling crates:
 
-`gfx_vga.rs` is the experimental backend.  We enter at 32-bit protected mode
-with no real-mode BIOS, so VBE (int 0x10) is unavailable; VGA mode 13h is
-programmed directly over I/O ports instead.  Framebuffer writes are verified
-(QEMU screendump shows the correct wallpaper/window/title colours), but the
-current VGA timing/plane setup renders **vertical stripes**.  `mise run desktop`
-boots the variant.  This is a foundation, not a finished desktop.
+```
+Malus (kernel glue)  ->  Vintner (desktop app)  ->  Cider (graphics library)
+```
 
-The clean fix is a bootloader-stage VBE mode set producing a linear
-framebuffer, which sidesteps VGA plane mechanics entirely.
+Cider's `gfx_core` is a host-tested 8-bit desktop engine: canvas primitives,
+overlapping windows with focus/Z-order/minimise, hit-testing and a full
+repaint path.  Vintner adds taskbar, launching and an event model.  The
+kernel does no window management at all — it just hands Vintner a pixel sink.
+
+The old VGA mode 13h backend produced vertical stripes under QEMU because of
+its four-plane chain-4 memory layout.  The fix is architectural: the BIOS
+stage-1 now calls VBE 2.0 **while still in real mode**, sets mode 0x105
+(1024x768x8bpp, linear) and publishes the framebuffer geometry in a small
+block at physical 0x5000.  `vbe.rs` decodes that block (7 host tests,
+including the pitch-vs-width padding case); `desktop.rs` reads it, boots a
+Vintner shell and writes each `(x, y, colour)` through a volatile sink into
+the linear buffer.  No plane registers, no bank switching.
+
+Verified end to end: `mise run desktop-shot` boots the dual-mode ISO and
+captures the guest framebuffer via QEMU's monitor.  The 1024x768 screenshot
+shows a clean blue wallpaper with three crisp windows — grey title bars,
+a red focused title bar, white borders and the taskbar strip — **with no
+stripes**.  This is a real desktop rendered on a real VBE framebuffer.
+
+The kernel's boot stub already maps 0xC0000000-0xFFFFFFFF as a 1 GiB huge
+page, so the typical LFB address (QEMU reports 0xFD000000) is reachable
+without touching the page tables.  Mode 0x105 is 8bpp, one byte per pixel,
+which is exactly Cider's `Canvas` format.
 
 ---
 
