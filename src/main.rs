@@ -30,6 +30,10 @@ mod vmm_core;
 mod storage_bridge;
 mod elf_loader;
 mod vbe;
+mod pf_core;
+// Always compiled so the pf_entry assembly stub's `pf_unhandled` symbol is
+// defined even when the default build routes #PF to the generic fault gate.
+mod pf;
 #[cfg(feature = "vbe_desktop")]
 mod desktop;
 #[cfg(feature = "virtio_probe")]
@@ -79,24 +83,31 @@ pub extern "C" fn rust_main(magic: u64, info_ptr: u64) -> ! {
     io::console_init();
     banner(magic, info_ptr);
     let arbiter = self_check();
-    #[cfg(feature = "virtio_probe")]
+    #[cfg(feature = "pf_demo")]
+    {
+        let _ = arbiter;
+        pf::demo()
+    }
+    #[cfg(all(not(feature = "pf_demo"), feature = "virtio_probe"))]
     {
         let _ = arbiter;
         let ok = virtio_probe::run();
         println!("[virtio] probe result: {}", ok);
         halt()
     }
-    #[cfg(all(not(feature = "virtio_probe"), feature = "vbe_desktop"))]
+    #[cfg(all(not(feature = "pf_demo"), not(feature = "virtio_probe"), feature = "vbe_desktop"))]
     {
         let _ = arbiter;
         desktop::run();
     }
-    #[cfg(all(not(feature = "virtio_probe"), not(feature = "vbe_desktop"), feature = "user_demo"))]
+    #[cfg(all(not(feature = "pf_demo"), not(feature = "virtio_probe"),
+                not(feature = "vbe_desktop"), feature = "user_demo"))]
     {
         let _ = arbiter;
         user::demo();
     }
-    #[cfg(all(not(feature = "virtio_probe"), not(feature = "vbe_desktop"), not(feature = "user_demo")))]
+    #[cfg(all(not(feature = "pf_demo"), not(feature = "virtio_probe"),
+                not(feature = "vbe_desktop"), not(feature = "user_demo")))]
     start_preemption(arbiter)
 }
 

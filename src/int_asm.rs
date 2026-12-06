@@ -179,6 +179,69 @@ actor_thunk:
 1:  hlt
     jmp 1b
 
+    /* ---- #PF gate: vector 0x0E ----
+     * Unlike the generic fault gate, this one can REPAIR and retry.  The CPU
+     * pushes error code + RIP/CS/RFLAGS.  We save 15 GPRs on top; the error
+     * code then sits at rsp+120.  After pf_dispatch returns true we restore
+     * the GPRs, drop the error code and iretq back to the faulting instruction
+     * so it re-executes against the newly installed mapping. */
+    .global pf_entry
+pf_entry:
+    movq 16(%rsp), %r11            /* CS of the fault */
+    testq $3, %r11
+    jnz .Lpf_from_user             /* ring-3 PF needs a working TSS ltr */
+
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq 120(%rsp), %rdi           /* error code */
+    movq %cr2, %rsi                /* faulting linear address */
+    call pf_dispatch
+
+    testq %rax, %rax
+    jz .Lpf_unhandled
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    addq $8, %rsp                  /* consume the error code */
+    iretq                         /* retry the instruction that faulted */
+
+.Lpf_from_user:
+    movq 0(%rsp), %rdi
+    movq %cr2, %rsi
+    jmp pf_unhandled
+
+.Lpf_unhandled:
+    movq 120(%rsp), %rdi
+    movq %cr2, %rsi
+    call pf_unhandled
+
     /* ---- generic fault gate ----
      * #PF/#GPF/#UD push an error code before the CPU frame.  We normalise it
      * away so the Rust handler always sees the same Context layout. */

@@ -95,6 +95,8 @@ rustc --test --edition 2021 src/vbe.rs -o /tmp/malus-vbe-test
 /tmp/malus-vbe-test --test-threads=1
 rustc --test --edition 2021 tests/virtio_core.rs -o /tmp/malus-virtio-test
 /tmp/malus-virtio-test --test-threads=1
+rustc --test --edition 2021 src/pf_core.rs -o /tmp/malus-pf-test
+/tmp/malus-pf-test --test-threads=1
 rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 /tmp/malus-core-test --test-threads=1
 """
@@ -102,7 +104,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -112,7 +114,7 @@ cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
 
 [tasks.clean]
 description = "Remove build output"
-run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
+run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
 
 [tasks.all]
 description = "Check, test and boot"
@@ -160,5 +162,14 @@ python3 tools/boot/make_virtio_disk.py
 timeout 20 qemu-system-x86_64 -m 128M -display none -no-reboot \\
   -kernel target-virtio/x86_64-malus/debug/malus \\
   -drive file=/tmp/malus-virtio-disk.img,if=virtio,format=raw \\
+  -serial stdio || true
+"""
+
+[tasks.pf-test]
+description = "Trigger real #PF faults, demand-map two pages, verify iretq retry"
+run = """
+CARGO_TARGET_DIR=target-pf cargo build --features pf_demo
+timeout 15 qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -kernel target-pf/x86_64-malus/debug/malus \
   -serial stdio || true
 """

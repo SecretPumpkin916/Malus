@@ -42,6 +42,7 @@ mise run check   # Naming invariants + compilation audit
 | `src/block.rs` / `src/storage.rs` | Checksummed sector device + request queue, VFS backing store |
 | `src/heap_core.rs` / `src/heap.rs` | Boundary-tagged recyclable heap + GlobalAlloc shim |
 | `src/pmm_core.rs` | Bitmap physical frame allocator (demand-paging substrate) |
+| `src/pf_core.rs` / `src/pf.rs` | #PF classification (host-tested) + kernel demand mapper with retry |
 | `src/persist_core.rs` | Versioned, checksummed snapshot codec |
 | `src/process_core.rs` | Bounded process table: fork/exec/wait/exit state machine |
 | `src/vmm_core.rs` | Demand-paging policy: faults, swap, COW |
@@ -78,4 +79,4 @@ mise run check   # Naming invariants + compilation audit
 
 **Graphical desktop (VBE, verified)**: the graphics stack lives outside the kernel — Cider (library) and Vintner (desktop app). The BIOS stage-1 sets VBE mode 0x105 (1024x768x8bpp linear) in real mode and publishes the framebuffer geometry at 0x5000; `vbe.rs` parses it and `desktop.rs` paints a Vintner shell into it. `mise run desktop-shot` boots the ISO and captures `desktop.ppm` — clean windows, no VGA plane stripes.
 
-**Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. COM1 serial is the primary console; the `vbe_desktop` variant paints a Vintner desktop to a VBE linear framebuffer. Persistent storage works through the `virtio_probe` variant (legacy virtio-blk, one synchronous queue); there is no SMP, demand paging, or dynamic userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.
+**Current Boundaries**: the default build self-boots, runs contract self-tests, preempts between kernel actors, exercises the storage stack, loads an ELF user program, and runs a ring-3 shell. Both boot images carry a fixed pre-linked kernel image, not a live ELF loader. COM1 serial is the primary console; the `vbe_desktop` variant paints a Vintner desktop to a VBE linear framebuffer. Persistent storage works through the `virtio_probe` variant (legacy virtio-blk, one synchronous queue). The `pf_demo` variant proves real #PF handling: a fault repairs the page table and `iretq` retries the faulting instruction. There is no SMP, copy-on-write, or dynamic userspace loader. The user demo proves the privilege boundary but runs one fixed program. See MALUS.md §IX for the exact boundary.

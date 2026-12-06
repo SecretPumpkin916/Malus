@@ -209,7 +209,8 @@ descriptor, but this emulator rejects `ltr` with #GP even with a valid
 descriptor.  The TSS is prepared but not active.  Consequence: a ring-3 fault
 cannot reach a handler — the CPU has no ring-0 stack to push onto and raises
 #STACK_FAULT during entry.  A TSS is therefore still required before user
-faults can be diagnosed.  No demand paging or copy-on-write yet.
+faults can be diagnosed.  Kernel-mode demand paging is proven (§XX); user
+faults and copy-on-write still wait on a working TSS `ltr`.
 
 ---
 
@@ -353,7 +354,8 @@ host-tested and wired into the boot self-check:
   `[tier2] heap_frees=1` in the boot transcript.
 - **Physical frame allocator** (`pmm_core.rs`): bitmap over 4 KiB frames,
   frame 0 permanently reserved, hinted first-free scan, exact accounting.
-  This is the substrate for demand paging — no paging is built on it yet.
+  This is the substrate for demand paging, now exercised by the #PF repair
+  path in §XX.
 - **Snapshot codec** (`persist_core.rs`): versioned `MALUSFS1` image with a
   magic, sector count and FNV checksum. Encode/decode round-trips and refuses
   bad magic, version, truncation or corruption. This is the on-disk format a
@@ -467,7 +469,7 @@ RIP-relative relocations that the flat image format does not yet resolve.
     violation reaches a ring-0 fault handler instead of #STACK_FAULT.
 2.  **UEFI + live ELF stage-2**: drop the fixed flat image and BIOS-only
     assumption; load PT_LOAD segments directly in the stage-1.
-2.  **Demand paging**: page faults, copy-on-write, per-process heap growth.
+2.  **Demand paging depth**: copy-on-write and per-process heap growth on top of the proven #PF repair path (§XX).
 3.  **Timer Calibration & SMP**: Convert ticks to wall time; per-core APIC timers and run queues.
 4.  **Compatibility Depth**: Validate both profiles against real userland programs, not just a call-number table.
 5.  **Persistence Depth**: move the RAM checksummed device behind the virtio backend (§XIX), add an on-disk superblock, journaling and snapshots; wire virtio interrupts instead of polling.
@@ -519,7 +521,36 @@ deliberate next steps.
 
 ---
 
-## XX. In One Sentence
+## XX. Real #PF handling with instruction retry
+
+The `pf_demo` variant turns a hardware page fault into a repairable event,
+not a death sentence.  A dedicated `pf_entry` assembly gate saves the full
+`Context`, forwards the error code (at `rsp+120`) and CR2 to Rust, and on
+success restores the frame and `iretq`s back to the *faulting instruction*,
+which re-executes against the freshly installed mapping.
+
+- **`pf_core.rs`** decodes the five #PF flags and classifies each fault
+  against a two-page high-half demand window at `0xFFFF_8000_0000_0000`.
+  Only not-present, supervisor, data accesses inside the window qualify;
+  protection violations, reserved-bit faults, user accesses and instruction
+  fetches are rejected.  10 host tests.
+- **`pf.rs`** owns a three-level bottom table chain under PML4[256] (the
+  *first* high-half entry — PML4[511] is the last page) and a small
+  `Pmm`-managed frame pool.  A mapped page gets `invlpg` before the retry.
+  The subtle part was realising a negative high-half translation survives a
+  wrong PML4 index no matter how many TLB flushes you do.
+- The demo faults twice: a read on page 0 (read-only mapping) and a write on
+  page 1 (writable mapping), then re-reads both.  `verdict: 1`, `mapped=2
+  rejected=0`, and the magic value survives the retry.
+
+Rejected faults reach `pf_unhandled`, which prints CR2, the error code and
+all five decoded flags before halting — no infinite re-fault loop.  This is
+the substrate for copy-on-write and per-process heap growth; demand paging
+for user processes still waits on a working TSS `ltr`.
+
+---
+
+## XXI. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

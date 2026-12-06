@@ -55,6 +55,8 @@ struct Pointer {
 unsafe extern "C" {
     fn timer_entry();
     fn fault_entry();
+    #[cfg(feature = "pf_demo")]
+    fn pf_entry();
 }
 
 /// Install a device IRQ gate.  The vector must be in the shim's range; the
@@ -83,8 +85,18 @@ unsafe extern "C" {
 pub unsafe fn init() {
     // Fault gates first: a bad access after we enable interrupts should be
     // reported, not swallowed by a missing descriptor.
-    for vector in [0x06u8, 0x0D, 0x0E, 0xFF] {
+    for vector in [0x06u8, 0x0D, 0xFF] {
         IDT[vector as usize] = Gate::new(fault_entry as usize as u64);
+    }
+    // #PF gets a repair-and-retry gate when the demand-paging feature is on;
+    // otherwise it falls back to the diagnostic-only generic fault gate.
+    #[cfg(feature = "pf_demo")]
+    {
+        IDT[0x0E] = Gate::new(pf_entry as usize as u64);
+    }
+    #[cfg(not(feature = "pf_demo"))]
+    {
+        IDT[0x0E] = Gate::new(fault_entry as usize as u64);
     }
     IDT[TIMER_VECTOR as usize] = Gate::new(timer_entry as usize as u64);
 
