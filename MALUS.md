@@ -663,7 +663,48 @@ restore in one run.  Host suite: 260 tests green.
 
 ---
 
-## XXIV. In One Sentence
+## XXIV. Copy-on-write: splitting a shared frame on the first store
+
+Demand paging gave us not-present repair; COW needs the other half — a
+*present* protection fault that must be repaired instead of rejected.  The
+classifier in `pf_core` now treats a ring-3 store (`P=1, W=1, U=1`) inside the
+COW window `0x4000_7000` as `Decision::CowWrite`; every other present fault is
+still a hard rejection.  The glue re-checks the PTE so an address in the
+window without the software bit cannot be abused.
+
+The mechanism uses PTE bit 9 (AVL0, ignored by hardware) as the COW marker:
+
+```
+setup:   pt[7] = pt[8] = src_frame | PRESENT | USER | COW   (no WRITABLE)
+store:   #PF(P=1,W=1,U=1) at page 7
+repair:  new = cow_pool.alloc(); copy 4096 B src -> new
+         pt[7] = new | (old flags & !COW) | WRITABLE; invlpg
+retry:   iretq re-executes the store, now against the private frame
+```
+
+`cow_demo` (`mise run cow-test`) proves it end to end: ring 3 reads the shared
+magic through VA A (`0x4000_7000`) and VA B (`0x4000_8000`), stores a new word
+into VA A, then reports both views through `OP_IDENTITY`.  Serial output:
+
+```
+[pf] cow setup: two VAs -> one frame=2306048 magic=1234605616436508552
+[pf]   cow copied vaddr=1073770496 old=2306048 -> new=2310144 slot=2
+[syscall] n=1 op=2 rdi=16045690984503054900 ...   <- VA A: new word
+[syscall] n=2 op=2 rdi=1234605616436508552 ...    <- VA B: original magic
+[user] ring-3 program exited; syscalls=2 entered=1
+```
+
+VA B still sees the original magic after VA A was rewritten — the two views
+have genuinely diverged.  This is the substrate a real `fork` needs: clone the
+parent's PTEs with COW set, let either process write, copy only the touched
+frames.  What is still missing for `fork` itself is a second page table rooted
+in its own CR3 (the `space_demo` already has independent CR3s, so the two
+halves now exist and only need wiring).  Host suite: 266 tests green, including
+6 new COW classification/bit tests.
+
+---
+
+## XXV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

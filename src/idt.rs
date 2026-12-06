@@ -55,7 +55,7 @@ struct Pointer {
 unsafe extern "C" {
     fn timer_entry();
     fn fault_entry();
-    #[cfg(any(feature = "pf_demo", feature = "user_pf_demo"))]
+    #[cfg(any(feature = "pf_demo", feature = "user_pf_demo", feature = "cow_demo"))]
     fn pf_entry();
 }
 
@@ -90,11 +90,11 @@ pub unsafe fn init() {
     }
     // #PF gets a repair-and-retry gate when the demand-paging feature is on;
     // otherwise it falls back to the diagnostic-only generic fault gate.
-    #[cfg(any(feature = "pf_demo", feature = "user_pf_demo"))]
+    #[cfg(any(feature = "pf_demo", feature = "user_pf_demo", feature = "cow_demo"))]
     {
         IDT[0x0E] = Gate::new(pf_entry as usize as u64);
     }
-    #[cfg(not(any(feature = "pf_demo", feature = "user_pf_demo")))]
+    #[cfg(not(any(feature = "pf_demo", feature = "user_pf_demo", feature = "cow_demo")))]
     {
         IDT[0x0E] = Gate::new(fault_entry as usize as u64);
     }

@@ -11,6 +11,8 @@
 //!   - supervisor faults in the high-half demand region map as kernel pages;
 //!   - ring-3 faults in the low-half user data window map as U/S=1 pages,
 //!     writable only when the faulting access was a store;
+//!   - ring-3 *write* faults in the COW window (a present, read-only page with
+//!     the PTE's software COW bit set) are copied into a private frame;
 //!   - reserved-bit, protection and instruction-fetch faults are always
 //!     rejected.
 //! Everything else is a real bug and must reach the diagnostic handler.
@@ -28,6 +30,16 @@ pub const DEMAND_END: u64 = DEMAND_BASE + (DEMAND_PAGES as u64) * 4096;
 pub const USER_DEMAND_BASE: u64 = 0x0000_0000_4000_5000;
 pub const USER_DEMAND_PAGES: usize = 2;
 pub const USER_DEMAND_END: u64 = USER_DEMAND_BASE + (USER_DEMAND_PAGES as u64) * 4096;
+
+/// The COW window: one page at `0x4000_7000` prepared as a shared, read-only
+/// mapping whose PTE carries the software COW bit.  A ring-3 store here is a
+/// legitimate copy-on-write request, not a protection violation.
+pub const USER_COW_BASE: u64 = 0x0000_0000_4000_7000;
+pub const USER_COW_END: u64 = USER_COW_BASE + 4096;
+
+/// Software-only bit in an x86-64 PTE (bit 9, AVL0).  Hardware ignores it; we
+/// use it to mark a present-but-read-only user page as copy-on-write.
+pub const PTE_COW: u64 = 1 << 9;
 
 /// #PF error-code bits (Intel SDM Vol.3 §4.7).
 pub const PF_P: u64 = 1 << 0;     // 0 = not-present, 1 = protection violation
@@ -55,6 +67,9 @@ pub enum Decision {
     /// A ring-3 fault in the low-half user window.  The mapping must be
     /// U/S=1 so the retry from CPL 3 can reach it.
     UserDemandMap { page: u64, write: bool, user: bool },
+    /// A ring-3 store to a present, read-only COW page.  The glue copies the
+    /// frame and rewrites this page's PTE before the instruction is retried.
+    CowWrite { page: u64 },
     Reject(Reject),
 }
 
@@ -82,11 +97,18 @@ pub fn classify(vaddr: u64, ec: u64) -> Decision {
     if code.reserved() {
         return Decision::Reject(Reject::ReservedBit);
     }
-    if code.present() {
-        return Decision::Reject(Reject::ProtectionViolation);
-    }
     if code.instruction() {
         return Decision::Reject(Reject::InstructionFetch);
+    }
+    // A present protection violation from ring 3 that is a STORE inside the
+    // COW window is the one present-fault we repair.  The glue re-checks the
+    // PTE's software COW bit before copying; classification only narrows the
+    // candidate set by address + error code.
+    if code.present() {
+        if code.write() && code.user() && vaddr >= USER_COW_BASE && vaddr < USER_COW_END {
+            return Decision::CowWrite { page: vaddr & !0xFFF };
+        }
+        return Decision::Reject(Reject::ProtectionViolation);
     }
     // A user-mode access to a low-half address inside the user window is a
     // legitimate demand miss.  Any other user fault (kernel address, code,
@@ -121,7 +143,8 @@ pub struct Stats {
 impl Stats {
     pub fn record(&mut self, decision: Decision) {
         match decision {
-            Decision::DemandMap { .. } | Decision::UserDemandMap { .. } => self.mapped += 1,
+            Decision::DemandMap { .. } | Decision::UserDemandMap { .. }
+            | Decision::CowWrite { .. } => self.mapped += 1,
             Decision::Reject(_) => self.rejected += 1,
         }
     }
@@ -257,6 +280,64 @@ mod tests {
         s.record(classify(USER_DEMAND_BASE, PF_U));
         s.record(classify(USER_DEMAND_BASE, PF_U | PF_W));
         assert_eq!(s, Stats { mapped: 2, rejected: 0 });
+    }
+
+    #[test]
+    fn cow_write_in_window_is_accepted() {
+        // P=1 (protection), W=1 (store), U=1 (ring 3) -- exactly what a
+        // write to a present, read-only COW page raises.
+        let ec = PF_P | PF_W | PF_U;
+        assert_eq!(classify(USER_COW_BASE + 37, ec),
+                   Decision::CowWrite { page: USER_COW_BASE });
+        assert_eq!(classify(USER_COW_BASE + 4095, ec),
+                   Decision::CowWrite { page: USER_COW_BASE });
+    }
+
+    #[test]
+    fn cow_read_is_not_a_cow_request() {
+        // Reading a read-only COW page succeeds in hardware; if a present
+        // read fault somehow arrives it is a real protection violation.
+        assert_eq!(classify(USER_COW_BASE, PF_P | PF_U),
+                   Decision::Reject(Reject::ProtectionViolation));
+    }
+
+    #[test]
+    fn cow_write_outside_window_still_rejected() {
+        let ec = PF_P | PF_W | PF_U;
+        assert_eq!(classify(USER_DEMAND_BASE, ec),
+                   Decision::Reject(Reject::ProtectionViolation));
+        assert_eq!(classify(USER_COW_END, ec),
+                   Decision::Reject(Reject::ProtectionViolation));
+    }
+
+    #[test]
+    fn supervisor_or_reserved_cow_fault_rejected() {
+        // A kernel store to the COW window is a bug, not a user COW request.
+        assert_eq!(classify(USER_COW_BASE, PF_P | PF_W),
+                   Decision::Reject(Reject::ProtectionViolation));
+        assert_eq!(classify(USER_COW_BASE, PF_P | PF_W | PF_U | PF_RSVD),
+                   Decision::Reject(Reject::ReservedBit));
+        assert_eq!(classify(USER_COW_BASE, PF_P | PF_W | PF_U | PF_ID),
+                   Decision::Reject(Reject::InstructionFetch));
+    }
+
+    #[test]
+    fn cow_pte_bit_is_software_only() {
+        assert_eq!(PTE_COW, 1 << 9);
+        let pte = 0x24_0000 | 1 | (1 << 2) | PTE_COW; // present + user + COW
+        assert_ne!(pte & PTE_COW, 0);
+        // Clearing the bit and adding WRITABLE is the entire repair.
+        let fixed = (pte & !PTE_COW) | 2;
+        assert_eq!(fixed & PTE_COW, 0);
+        assert_ne!(fixed & 2, 0);
+        assert_eq!(fixed & 1, 1, "present survives the repair");
+    }
+
+    #[test]
+    fn stats_count_cow_as_mapped() {
+        let mut s = Stats::default();
+        s.record(classify(USER_COW_BASE, PF_P | PF_W | PF_U));
+        assert_eq!(s, Stats { mapped: 1, rejected: 0 });
     }
 
     #[test]

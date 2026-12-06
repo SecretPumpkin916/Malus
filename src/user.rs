@@ -63,6 +63,10 @@ pub unsafe fn prepare_user() -> bool {
         fn user_demand_program();
         #[cfg(feature = "user_pf_demo")]
         fn user_demand_program_end();
+        #[cfg(feature = "cow_demo")]
+        fn user_cow_program();
+        #[cfg(feature = "cow_demo")]
+        fn user_cow_program_end();
     }
     #[cfg(not(feature = "space_demo"))]
     if !paging::install_user_page() {
@@ -176,12 +180,17 @@ pub unsafe fn prepare_user() -> bool {
     }
     #[cfg(not(feature = "space_demo"))]
     {
-        #[cfg(feature = "user_pf_demo")]
+        #[cfg(feature = "cow_demo")]
+        let (src, end) = (user_cow_program as *const u8,
+                          user_cow_program_end as *const u8);
+        #[cfg(all(not(feature = "cow_demo"), feature = "user_pf_demo"))]
         let (src, end) = (user_demand_program as *const u8,
                           user_demand_program_end as *const u8);
-        #[cfg(all(not(feature = "user_pf_demo"), feature = "user_fault_demo"))]
+        #[cfg(all(not(feature = "cow_demo"), not(feature = "user_pf_demo"),
+                    feature = "user_fault_demo"))]
         let (src, end) = (user_violation as *const u8, user_violation_end as *const u8);
-        #[cfg(all(not(feature = "user_pf_demo"), not(feature = "user_fault_demo")))]
+        #[cfg(all(not(feature = "cow_demo"), not(feature = "user_pf_demo"),
+                    not(feature = "user_fault_demo")))]
         let (src, end) = (user_program as *const u8, user_program_end as *const u8);
         let len = end.offset_from(src) as usize;
         let dst = paging::user_code_frame() as *mut u8;
@@ -428,6 +437,14 @@ pub fn demo() -> ! {
     if !unsafe { prepare_user() } {
         io::raw_str("[user] user-page setup failed\n");
         loop { unsafe { core::arch::asm!("hlt", options(nostack)) }; }
+    }
+    #[cfg(feature = "cow_demo")]
+    {
+        const COW_MAGIC: u64 = 0x1122_3344_5566_7788;
+        if !unsafe { crate::pf::cow_setup(COW_MAGIC) } {
+            io::raw_str("[user] cow_setup failed\n");
+            loop { unsafe { core::arch::asm!("hlt", options(nostack)) }; }
+        }
     }
     unsafe { crate::idt::init() };
     unsafe { init_syscall() };

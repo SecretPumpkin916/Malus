@@ -189,6 +189,42 @@ user_demand_program:
     .global user_demand_program_end
 user_demand_program_end:
 
+    /* ---- copy-on-write: two VAs share one read-only frame ----
+     * The kernel maps page 7 (0x40007000) and page 8 (0x40008000) to the same
+     * physical frame, present + user + COW bit, no WRITABLE.  Reads see the
+     * shared magic.  A store to page 7 raises #PF(P=1,W=1,U=1); pf.rs copies
+     * the frame and makes only page 7 writable.  Page 8 must still see the
+     * original magic -- that divergence is the proof of real COW. */
+    .align 16
+    .global user_cow_program
+    .type user_cow_program, @function
+user_cow_program:
+    movq 0x40007000, %r9           /* shared magic via VA A (no fault) */
+    movq 0x40008000, %r10          /* same magic via alias VA B (no fault) */
+
+    /* Fault after a read but before any syscall: exercise COW repair on the
+     * iretq path, then sysretq on the two reports below. */
+    movabsq $0xDEADBEEFCAFE1234, %r8
+    movq %r8, 0x40007000           /* COW fault -> copy -> retry store */
+
+    movq 0x40007000, %r11          /* VA A now sees the new value */
+    movq 0x40008000, %r12          /* VA B must still see the old magic */
+
+    movq %r11, %rdi                /* report new value (VA A) */
+    movq $2, %rax
+    syscall
+    movq %r12, %rdi                /* report old value (VA B) */
+    movq $2, %rax
+    syscall
+
+    xorl %eax, %eax                /* OP_EXIT */
+    syscall
+1:  hlt
+    jmp 1b
+    .size user_cow_program, .-user_cow_program
+    .global user_cow_program_end
+user_cow_program_end:
+
     /* ---- deliberate violation: read kernel memory from ring 3 ----
      * The kernel's huge page is supervisor-only; this must raise #PF that
      * reaches the kernel fault handler instead of double-faulting. */

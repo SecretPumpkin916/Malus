@@ -17,7 +17,7 @@
 //! both privilege levels.
 
 use crate::io;
-use crate::pf_core::{self, Decision, Reject, Stats, DEMAND_BASE};
+use crate::pf_core::{self, Decision, Reject, Stats, DEMAND_BASE, PTE_COW};
 use crate::pmm_core::Pmm;
 use crate::paging_core::{PRESENT, WRITABLE, USER, pt_index};
 
@@ -60,6 +60,20 @@ static mut USER_POOL_WORDS: [u64; 1] = [0; 1];
 static mut USER_PMM: Pmm = Pmm::new(USER_POOL_FRAMES);
 static mut USER_READY: bool = false;
 
+// A third pool for copy-on-write.  One frame holds the shared original (two
+// user VAs alias it read-only); a write allocates a fresh frame from here and
+// leaves the original untouched so the other VA keeps the old view.
+const COW_POOL_FRAMES: usize = 3;
+
+#[repr(C, align(4096))]
+struct CowFramePool([u8; COW_POOL_FRAMES * 4096]);
+
+static mut COW_POOL: CowFramePool = CowFramePool([0; COW_POOL_FRAMES * 4096]);
+static mut COW_POOL_WORDS: [u64; 1] = [0; 1];
+static mut COW_PMM: Pmm = Pmm::new(COW_POOL_FRAMES);
+static mut COW_READY: bool = false;
+static mut COW_COPIES: u64 = 0;
+
 /// Install the bottom tables once.  Safe to call repeatedly; the `READY`
 /// guard makes later calls a no-op so a re-init cannot reset live mappings.
 pub unsafe fn init() -> bool {
@@ -98,6 +112,7 @@ pub extern "C" fn pf_dispatch(error_code: u64, cr2: u64) -> bool {
             Decision::UserDemandMap { page, write, user } => {
                 user_demand_map(page, write, user)
             }
+            Decision::CowWrite { page } => cow_copy(page),
             Decision::Reject(reason) => {
                 log_reject(reason, cr2, error_code);
                 false
@@ -150,6 +165,115 @@ unsafe fn user_demand_map(page: u64, write: bool, user: bool) -> bool {
     io::raw_u64(write as u64);
     io::raw_byte(b'\n');
     true
+}
+
+/// Repair a copy-on-write store from ring 3.
+///
+/// The PTE at `page` is present + U/S=1 + read-only with the software COW bit
+/// set, and two or more VAs point at the same source frame.  We allocate a
+/// private frame, copy the whole 4 KiB, and rewrite *this* VA's PTE to the new
+/// frame with WRITABLE and the COW bit cleared.  The other VAs still point at
+/// the original frame, so the write is invisible to them -- real copy-on-write
+/// semantics, enforced by the MMU and retried through `iretq`.
+unsafe fn cow_copy(page: u64) -> bool {
+    extern "C" { static mut user_pt: u8; }
+    let idx = pt_index(page);
+    let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
+    let old_pte = *pt.add(idx);
+
+    // Re-check the software bit: classification only used the error code and
+    // address.  A store to a present page without COW is a genuine violation.
+    if old_pte & PRESENT == 0 || old_pte & PTE_COW == 0 {
+        io::raw_str("[pf]   cow: PTE lacks COW bit at vaddr=");
+        io::raw_u64(page);
+        io::raw_byte(b'\n');
+        return false;
+    }
+    let old_phys = old_pte & 0x000F_FFFF_FFFF_F000;
+
+    if !COW_READY {
+        let pmm = core::ptr::addr_of_mut!(COW_PMM);
+        let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+        if (*pmm).init(&mut *words).is_err() { return false; }
+        COW_READY = true;
+    }
+    let pmm = core::ptr::addr_of_mut!(COW_PMM);
+    let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+    let slot = match (*pmm).alloc(&mut *words, 0) {
+        Some(s) => s,
+        None => {
+            io::raw_str("[pf]   cow pool exhausted\n");
+            return false;
+        }
+    };
+    let pool = core::ptr::addr_of!(COW_POOL) as usize as u64;
+    let new_phys = pool + (slot as u64) * FRAME;
+    core::ptr::copy_nonoverlapping(old_phys as *const u8, new_phys as *mut u8,
+                                   FRAME as usize);
+
+    // Preserve U/S and any other hardware flags; clear COW, add WRITABLE.
+    *pt.add(idx) = new_phys | (old_pte & !PTE_COW & 0xFFF) | WRITABLE;
+    COW_COPIES += 1;
+    core::arch::asm!("invlpg [{0}]", in(reg) page, options(nostack));
+
+    io::raw_str("[pf]   cow copied vaddr=");
+    io::raw_u64(page);
+    io::raw_str(" old=");
+    io::raw_u64(old_phys);
+    io::raw_str(" -> new=");
+    io::raw_u64(new_phys);
+    io::raw_str(" slot=");
+    io::raw_u64(slot as u64);
+    io::raw_byte(b'\n');
+    true
+}
+
+/// Prepare the shared COW page for the `cow_demo`: two user VAs (page 7 and
+/// page 8) point at one physical frame, both present + U/S=1 + read-only +
+/// COW.  The source frame is filled with a recognisable word so ring 3 can
+/// observe that the two views diverge after a write.
+pub unsafe fn cow_setup(magic: u64) -> bool {
+    extern "C" { static mut user_pt: u8; }
+    if !COW_READY {
+        let pmm = core::ptr::addr_of_mut!(COW_PMM);
+        let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+        if (*pmm).init(&mut *words).is_err() { return false; }
+        COW_READY = true;
+    }
+    let pmm = core::ptr::addr_of_mut!(COW_PMM);
+    let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+    let slot = match (*pmm).alloc(&mut *words, 0) {
+        Some(s) => s,
+        None => return false,
+    };
+    let pool = core::ptr::addr_of!(COW_POOL) as usize as u64;
+    let src = pool + (slot as u64) * FRAME;
+    core::slice::from_raw_parts_mut(src as *mut u8, FRAME as usize).fill(0);
+    core::ptr::write_volatile(src as *mut u64, magic);
+
+    let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
+    let base = pf_core::USER_COW_BASE;
+    let pte = src | PRESENT | USER | PTE_COW; // deliberately no WRITABLE
+    *pt.add(pt_index(base)) = pte;
+    *pt.add(pt_index(base + FRAME)) = pte; // second VA aliases the same frame
+    core::arch::asm!("invlpg [{0}]", in(reg) base, options(nostack));
+    core::arch::asm!("invlpg [{0}]", in(reg) base + FRAME, options(nostack));
+
+    io::raw_str("[pf] cow setup: two VAs -> one frame=");
+    io::raw_u64(src);
+    io::raw_str(" magic=");
+    io::raw_u64(magic);
+    io::raw_byte(b'\n');
+    true
+}
+
+/// Read both COW views from ring 0; used by the demo to prove divergence.
+pub unsafe fn cow_peek(page: u64, offset: usize) -> u64 {
+    core::ptr::read_volatile((page + offset as u64) as *const u64)
+}
+
+pub fn cow_copies() -> u64 {
+    unsafe { COW_COPIES }
 }
 
 unsafe fn demand_map(page: u64, write: bool) -> bool {
