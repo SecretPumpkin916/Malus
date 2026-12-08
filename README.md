@@ -1,5 +1,9 @@
 # Malus
 
+<p align="center">
+  <img src="assets/malus.png" alt="Malus mascot" width="320">
+</p>
+
 **Monolithic shape, microkernel discipline.** A standalone, pure-Rust, self-hosting kernel.
 
 License: GPL-3.0-only. See [LICENSE](LICENSE).

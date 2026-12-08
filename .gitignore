@@ -11,6 +11,7 @@
 *.flat
 *.ppm
 *.png
+!assets/*.png
 
 # Editor / OS noise
 .DS_Store
