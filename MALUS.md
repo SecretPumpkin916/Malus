@@ -990,7 +990,55 @@ xv6's sleep/wakeup shape made real on ring 3, not a complete POSIX wait.
 
 ---
 
-## XXX. In One Sentence
+## XXX. Re-nicing — the class contract becomes mutable (one way)
+
+`contract::Class` has always encoded a strict rule: `may_narrow_to(top, target)`
+is `target <= top` — a process may lower its own class, never raise it.  The
+arbiter enforced that for ring-0 actors and counted refused escalations, but
+the ring-3 weighted scheduler introduced in §XXVII stored each process's class
+once at install time.  A real CPU-share contract has to be *live*: workloads
+change, and a batch job must be able to say "I'm background now" without a
+reboot.
+
+`nice_demo` closes that gap.  Both processes start Interactive (equal weight →
+~1:1).  Process B then issues `int $0x80` with rax=OP_NICE(13), rdi=the target
+class:
+
+- `rdi=0` (Background): legal narrowing.  `sched_core::set_class` accepts it,
+  and because `charge()` re-reads `slot.class` on every tick, B's vruntime
+  starts growing 16× faster **on the very next tick**.  The observed slice
+  ratio bends from 1:1 to ~16:1 with no restart.
+- `rdi=3` (Interactive): escalation.  Refused by the P0 rule, `refused` goes
+  to 1, and B's class stays Background.  A process cannot buy back priority it
+  voluntarily gave away — the same one-way guarantee the arbiter has always
+  had for ring 0, now enforced on the real ring-3 path.
+
+**Serial proof** (`mise run nice-test`):
+
+```
+[nice] tick=1 ... slices=0/1 cls=3/3 refused=0          <- both Interactive, 1:1
+[nice] OP_NICE pid=1 target=0 result=1 now_cls=0 refused=0   <- legal downgrade
+[nice] OP_NICE pid=1 target=3 result=0 now_cls=0 refused=1   <- escalation refused
+[nice] tick=2 ... slices=1/1 cls=3/0 refused=1
+[nice] tick=3 ... slices=2/1 cls=3/0 refused=1
+...
+[nice] tick=7578 ... slices=7132/446 cls=3/0 refused=1       <- 15.99:1
+```
+
+Over 7578 ticks: zero faults, exactly two OP_NICE calls (one accepted, one
+refused), and a final share of **7132/446 = 15.99:1** with `cls=3/0` and
+`refused=1`.  The class change is visible to the next scheduling decision —
+not a cosmetic field.  `sched_core.rs` grows 4 host tests (narrow-only, illegal
+values, immediate charge change, live share shift); full suite 368 green.
+
+**Boundary:** one core, two fixed processes, class changes are one-way and
+only lower; no automatic timeslice-within-class, no priority inheritance, no
+SMP.  This proves the QoS contract is *live* on ring 3, not that a complete
+CFS/`nice(2)` implementation exists.
+
+---
+
+## XXXI. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

@@ -108,11 +108,15 @@ pub struct FrameTable {
     pub current: usize,
     pub switches: u64,
     pub ticks: u64,
+    /// Refused escalation attempts — visible, never silently ignored.  Same
+    /// P0 rule as `arbiter`: a process may only narrow (lower) its own class.
+    pub refused: u64,
 }
 
 impl FrameTable {
     pub const fn new() -> Self {
-        Self { slots: [Slot::empty(); MAX_PROCS], current: 0, switches: 0, ticks: 0 }
+        Self { slots: [Slot::empty(); MAX_PROCS], current: 0, switches: 0, ticks: 0,
+               refused: 0 }
     }
 
     /// Install a runnable process with the default Standard class.
@@ -144,6 +148,23 @@ impl FrameTable {
             sleeping: false, chan: 0,
         };
         true
+    }
+
+    /// Re-nice a process: declare a *narrower* (lower or equal) class.  The P0
+    /// rule from `contract::Class::may_narrow_to` is `target <= current`, so
+    /// escalation is refused and counted — a process cannot buy more CPU by
+    /// claiming Interactive after starting Background.  `charge()` reads the
+    /// class each tick, so a successful downgrade changes the CPU share at
+    /// once, with no other machinery.
+    pub fn set_class(&mut self, id: u32, target: u8) -> bool {
+        if target > CLASS_INTERACTIVE { self.refused += 1; return false; }
+        match self.slots.iter_mut().find(|s| s.active && s.id == id) {
+            Some(s) => {
+                if target <= s.class { s.class = target; true }
+                else { self.refused += 1; false }
+            }
+            None => { self.refused += 1; false }
+        }
     }
 
     pub fn active_count(&self) -> usize {
@@ -387,5 +408,66 @@ mod tests {
         assert_eq!(hi.vruntime, 4096);   // 1024*1024/256
         assert_eq!(lo.vruntime, 65536);  // 1024*1024/16
         assert_eq!(lo.vruntime / hi.vruntime, 16);
+    }
+
+    #[test]
+    fn set_class_narrows_only() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        // Downgrade Interactive -> Standard is legal (target <= current).
+        assert!(t.set_class(1, CLASS_STANDARD));
+        assert_eq!(t.slots[0].class, CLASS_STANDARD);
+        // Escalating Standard -> Interactive is refused and counted (P0).
+        assert!(!t.set_class(1, CLASS_INTERACTIVE));
+        assert_eq!(t.slots[0].class, CLASS_STANDARD, "escalation must not stick");
+        assert_eq!(t.refused, 1);
+        // Downgrade all the way to Background is fine.
+        assert!(t.set_class(1, CLASS_BACKGROUND));
+        assert_eq!(t.slots[0].class, CLASS_BACKGROUND);
+        assert_eq!(t.refused, 1, "legal changes never increment refused");
+    }
+
+    #[test]
+    fn set_class_rejects_illegal_and_unknown() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        assert!(!t.set_class(1, 99), "out-of-range class refused");
+        assert!(!t.set_class(2, CLASS_BACKGROUND), "unknown pid refused");
+        assert_eq!(t.refused, 2);
+        assert_eq!(t.slots[0].class, CLASS_INTERACTIVE, "nothing changed");
+    }
+
+    #[test]
+    fn charge_uses_new_class_after_downgrade() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        t.slots[0].charge();
+        assert_eq!(t.slots[0].vruntime, 4096, "interactive charge is small");
+        assert!(t.set_class(1, CLASS_BACKGROUND));
+        t.slots[0].charge();
+        assert_eq!(t.slots[0].vruntime, 4096 + 65536,
+                   "after downgrade the very next charge uses the new weight");
+    }
+
+    #[test]
+    fn downgrade_shifts_share() {
+        // Both start Interactive: equal 1:1 share.  Downgrade pid 2 to
+        // Background mid-run: its share should collapse while pid 1 keeps
+        // running — proof that re-nicing changes live scheduling, not just a
+        // stored field.
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        t.install_with_class(2, 0x3000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        for _ in 0..400 { let _ = t.tick(&frame(0), 0); }
+        let before = [t.slots[0].slices, t.slots[1].slices];
+        let diff = if before[0] > before[1] { before[0] - before[1] } else { before[1] - before[0] };
+        assert!(diff <= 2, "equal Interactive classes start ~1:1, got {:?}", before);
+        assert!(t.set_class(2, CLASS_BACKGROUND));
+        t.slots[0].slices = 0;
+        t.slots[1].slices = 0;
+        for _ in 0..1700 { let _ = t.tick(&frame(0), 0); }
+        let after = [t.slots[0].slices, t.slots[1].slices];
+        assert!(after[0] > after[1] * 12,
+                "after pid2 downgrade, pid1 should dominate ~16:1, got {:?}", after);
     }
 }

@@ -713,6 +713,58 @@ user_wait_child:
     .size user_wait_child, .-user_wait_child
     .global user_wait_child_end
 user_wait_child_end:
+
+    /* ---- nice demo: process A, a plain Interactive spinner ----
+     * Never changes class; it is the stable reference whose share should
+     * grow once process B downgrades itself. */
+    .align 16
+    .global user_nice_a
+    .type user_nice_a, @function
+user_nice_a:
+1:  incq %r12
+    movq $20000, %r13
+2:  decq %r13
+    jnz 2b
+    jmp 1b
+    .size user_nice_a, .-user_nice_a
+    .global user_nice_a_end
+user_nice_a_end:
+
+    /* ---- nice demo: process B, re-nices itself mid-run ----
+     * Spins 3 rounds (so the trace shows the initial ~1:1 share), then:
+     *   OP_NICE(rax=13, rdi=CLASS_BACKGROUND=0) -> legal downgrade;
+     *   OP_NICE(rax=13, rdi=CLASS_INTERACTIVE=3) -> illegal escalation,
+     *   refused by the P0 rule and counted.  r15 guards "only once". */
+    .align 16
+    .global user_nice_b
+    .type user_nice_b, @function
+user_nice_b:
+    movq $3, %r14
+1:  incq %r12
+    movq $20000, %r13
+2:  decq %r13
+    jnz 2b
+    decq %r14
+    jnz 1b
+    cmpq $0, %r15
+    jnz 5f
+    movq $1, %r15
+    /* legal downgrade: Background (0) */
+    movq $0, %rdi
+    movq $13, %rax
+    int $0x80
+    /* illegal escalation: Interactive (3) — must be refused */
+    movq $3, %rdi
+    movq $13, %rax
+    int $0x80
+5:  incq %r12
+    movq $20000, %r13
+3:  decq %r13
+    jnz 3b
+    jmp 5b
+    .size user_nice_b, .-user_nice_b
+    .global user_nice_b_end
+user_nice_b_end:
 "#,
     options(att_syntax),
 );
