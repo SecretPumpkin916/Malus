@@ -653,12 +653,66 @@ user_exit_spin:
     decq %r14
     jnz 1b
     movabsq $0xFEEDFACEDEADBEEF, %rax  /* exit code */
-    int $0x80                       /*自愿退出 → user_exit_dispatch */
+    int $0x80                       /* voluntary exit -> user_exit_dispatch */
     hlt                             /* unreachable: never resumed */
 3:  jmp 3b
     .size user_exit_spin, .-user_exit_spin
     .global user_exit_spin_end
 user_exit_spin_end:
+
+    /* ---- blocking-wait demo: parent that sleeps in wait, then reports ----
+     * Parent spins only 2 rounds, then rax=OP_WAIT(11), rdi=child_pid,
+     * `int $0x80` -> the kernel puts it to SLEEPING (frame preserved).  When
+     * the child exits, the kernel wakes it, injects the exit code into rax,
+     * and iretqs back here to the instruction after the trap.  It then moves
+     * rax->rdi and traps with rax=OP_IDENTITY(2) so the kernel prints the
+     * recovered code.  Finally it spins forever, proving it was resumed. */
+    .align 16
+    .global user_wait_parent
+    .type user_wait_parent, @function
+user_wait_parent:
+    /* No spin: call wait immediately so the parent is SLEEPING before the
+     * child's longer spin finishes and exits — that ordering is what proves
+     * the wakeup (not the fast-path reap) did the work. */
+    movq $2, %rdi                   /* rdi = child pid to wait on */
+    movq $11, %rax                  /* OP_WAIT */
+    int $0x80                       /* -> kernel suspends us */
+    /* Resumed: rax now holds the child's exit code, injected by the kernel. */
+    movq %rax, %rdi                 /* print the recovered code */
+    movq $2, %rax                   /* OP_IDENTITY */
+    int $0x80                       /* -> kernel prints rdi */
+    /* Spin forever after resume — proves the parent is alive with no fault. */
+3:  incq %r12
+    movq $20000, %r13
+4:  decq %r13
+    jnz 4b
+    jmp 3b
+    .size user_wait_parent, .-user_wait_parent
+    .global user_wait_parent_end
+user_wait_parent_end:
+
+    /* ---- blocking-wait demo: child that spins longer, then exits ----
+     * Spin 8 rounds (longer than the parent's 2) so the parent is already
+     * asleep in wait before this exit fires — that is what proves the
+     * wakeup (not the fast-path reap) did the work. */
+    .align 16
+    .global user_wait_child
+    .type user_wait_child, @function
+user_wait_child:
+    movq $8, %r14
+1:  incq %r12
+    movq $20000, %r13
+2:  decq %r13
+    jnz 2b
+    decq %r14
+    jnz 1b
+    movabsq $0xDEADBEEFCAFEBABE, %rax  /* exit code */
+    int $0x80                       /* -> kernel wakes the sleeping parent */
+    hlt
+3:  jmp 3b
+    .size user_wait_child, .-user_wait_child
+    .global user_wait_child_end
+user_wait_child_end:
 "#,
     options(att_syntax),
 );

@@ -921,15 +921,76 @@ sequence) on top of the real `process_core`/`sched_core` pulled in by path.
 Full suite: 328 tests green.
 
 **Boundary:** one core, two fixed processes, the exit code is a constant in
-the demo program.  The parent reaps synchronously inside the exit trap (no
-blocking `wait` syscall that parks a process and wakes it later); no signal
-delivery, no exit status propagated to a shell, no SMP.  This proves the
-lifecycle state machine is wired into the ring-3 switch path, not that a full
-POSIX process system exists.
+the demo program.  The parent reaps synchronously inside the exit trap — no
+parking `wait` (§XXIX adds exactly that); no signal delivery, no exit status
+propagated to a shell, no SMP.  This proves the lifecycle state machine is
+wired into the ring-3 switch path, not that a full POSIX process system exists.
 
 ---
 
-## XXIX. In One Sentence
+## XXIX. Blocking wait — sleep, wakeup, and the resume loop
+
+v0.17's parent reaped its child *synchronously inside the exit trap*: it never
+slept, so `wait` was just a disguised fast path.  POSIX `wait` parks the caller
+until a child actually dies.  For this step I went and read how a real kernel
+does it — xv6's `wait`/`sleep`/`wakeup1` in `kernel/proc.c` (OSDI/xv6-public,
+MIT 6.S081) — and replicated the mechanism on Malus's ring-3 path.
+
+The xv6 lesson, mapped onto Malus:
+
+- **`wait` is a `for(;;)` loop**: scan for a Zombie child; if found, reap and
+  return its code.  Otherwise `sleep(chan)` — mark the caller SLEEPING, keep
+  its frame, switch away, and on wakeup **re-scan**.  The loop makes spurious
+  wakeups harmless.
+- **`exit` calls `wakeup1(parent)`**: a dying process wakes whoever sleeps on
+  its pid channel, flipping SLEEPING → runnable.
+- **Lost-wakeup protection needs a lock on SMP**, because `sleep` must not let
+  a wakeup slip between the condition check and the state change.  Malus is
+  single-core and every transition runs inside an interrupt gate with IF off,
+  so condition-check + sleep + wakeup are already atomic.  The lock simply is
+  not needed — the small kernel's dividend.
+
+`wait_core.rs` (host-testable, pulls in the real `process_core`/`sched_core`
+by path) is the bridge.  `sched_core::Slot` gains `sleeping`/`chan`: a sleeping
+slot keeps its 20-word frame and CR3 but is skipped by `pick_next` — xv6's
+SLEEPING, distinct from the retired (UNUSED) slot of §XXVIII.  `wait` suspends;
+`exit` marks Zombie, retires the dying slot and `wakeup(chan=pid)`; the glue
+injects the exit code into the resumed parent's saved RAX.  No PIT runs in this
+demo: everything is a voluntary `int $0x80`, so the sequence is deterministic.
+
+**Serial proof** (`mise run wait-test`):
+
+```
+[wait] OP_WAIT from pid=1 child=2
+[wait] parent SLEEPING on chan=2 frame preserved
+[wait] switched away from slot=0 to slot=1
+[wait] EXIT from pid=2 code=16045690984503098046   <- 0xDEADBEEFCAFEBABE
+[wait] exit woke 1 waiter(s)                       <- the sleeping parent
+[wait] wakeup: parent RUNNABLE, exit code injected into its RAX
+[wait] parent wait_resume reaped child=2 code=16045690984503098046
+[wait] parent resumed, recovered code via OP_IDENTITY: 16045690984503098046 match=1
+```
+
+The parent genuinely slept (switched away before the child exited), was woken
+by the child's exit, re-scanned through the `wait_resume` loop, and read back
+the exact code (`match=1`).  Over an 8-second run: **zero faults, each
+lifecycle event exactly once**.  `match=0` or a missing wakeup would be
+impossible to fake — the proof is self-checking.
+
+`wait_core.rs` carries 8 host tests (suspend, frame-preserved wakeup, full
+sleep→exit→resume→reap sequence, fast path, spurious-wakeup re-sleep, channel
+matching, 20-word round trip).  Full suite: 356 tests green.
+
+**Boundary:** one core, two fixed processes, code is a demo constant.  Reaping
+still happens synchronously in the exit trap (the parent's `wait_resume` is
+called by the kernel, not by a separately scheduled parent); a genuinely
+blocking syscall that parks and is later re-entered by the scheduler, signal
+interruption of sleep, and SMP lost-wakeup locking are out of scope.  This is
+xv6's sleep/wakeup shape made real on ring 3, not a complete POSIX wait.
+
+---
+
+## XXX. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

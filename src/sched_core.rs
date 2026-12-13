@@ -74,6 +74,14 @@ pub struct Slot {
     pub class: u8,
     /// Virtual runtime: charged inversely to weight; the pick key.
     pub vruntime: u64,
+    /// SLEEPING (xv6): frame and slot are preserved, but the process is not
+    /// runnable until `wakeup` clears this.  Distinct from `active=false`
+    /// (UNUSED/retired), which discards the slot.  Single-core + interrupt
+    /// gates mean sleep/wakeup need no lock: the whole transition is atomic.
+    pub sleeping: bool,
+    /// Wait channel (xv6): the pid this process is waiting on.  `wakeup`
+    /// only clears processes whose chan matches.
+    pub chan: u64,
 }
 
 impl Slot {
@@ -81,6 +89,7 @@ impl Slot {
         Self {
             id: 0, cr3: 0, regs: [0; REGS], active: false,
             slices: 0, class: CLASS_STANDARD, vruntime: 0,
+            sleeping: false, chan: 0,
         }
     }
 
@@ -132,12 +141,42 @@ impl FrameTable {
         regs[R12] = seed_r12;
         *slot = Slot {
             id, cr3, regs, active: true, slices: 0, class, vruntime: 0,
+            sleeping: false, chan: 0,
         };
         true
     }
 
     pub fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.active).count()
+    }
+
+    /// Put a process to sleep on `chan`: keep its frame and slot (active),
+    /// but exclude it from picking until `wakeup` matches it.  Mirrors xv6's
+    /// `sleep` state transition; no lock needed on a single core with IF off.
+    pub fn sleep(&mut self, id: u32, chan: u64) -> bool {
+        match self.slots.iter_mut().find(|s| s.active && s.id == id && !s.sleeping) {
+            Some(s) => { s.sleeping = true; s.chan = chan; true }
+            None => false,
+        }
+    }
+
+    /// Wake exactly the sleeping processes whose chan matches (xv6 wakeup1):
+    /// SLEEPING -> runnable, keep frame/CR3/vruntime intact.  Returns count.
+    pub fn wakeup(&mut self, chan: u64) -> usize {
+        let mut n = 0;
+        for s in self.slots.iter_mut() {
+            if s.active && s.sleeping && s.chan == chan {
+                s.sleeping = false;
+                s.chan = 0;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Number of processes actually runnable (active and not sleeping).
+    pub fn runnable_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.active && !s.sleeping).count()
     }
 
     pub fn retire(&mut self, id: u32) -> bool {
@@ -162,7 +201,7 @@ impl FrameTable {
         let mut best: Option<(u64, u32, usize)> = None;
         for i in 0..self.slots.len() {
             let s = &self.slots[i];
-            if !s.active { continue; }
+            if !s.active || s.sleeping { continue; }
             let key = (s.vruntime, s.id, i);
             let take = match best {
                 None => true,
