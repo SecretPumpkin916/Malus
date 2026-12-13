@@ -28,6 +28,9 @@ mod pmm_core;
 mod persist_core;
 mod process_core;
 mod fork_core;
+mod sched_core;
+#[cfg(feature = "preempt_demo")]
+mod preempt;
 mod vmm_core;
 mod storage_bridge;
 mod elf_loader;
@@ -90,37 +93,42 @@ pub extern "C" fn rust_main(magic: u64, info_ptr: u64) -> ! {
     io::console_init();
     banner(magic, info_ptr);
     let arbiter = self_check();
-    #[cfg(feature = "elf_exec_demo")]
+    #[cfg(feature = "preempt_demo")]
+    {
+        let _ = arbiter;
+        preempt::run()
+    }
+    #[cfg(all(not(feature = "preempt_demo"), feature = "elf_exec_demo"))]
     {
         let _ = arbiter;
         elf_exec_demo::run()
     }
-    #[cfg(all(not(feature = "elf_exec_demo"), feature = "pf_demo"))]
+    #[cfg(all(not(feature = "preempt_demo"), not(feature = "elf_exec_demo"), feature = "pf_demo"))]
     {
         let _ = arbiter;
         pf::demo()
     }
-    #[cfg(all(not(feature = "elf_exec_demo"), not(feature = "pf_demo"), feature = "virtio_probe"))]
+    #[cfg(all(not(feature = "preempt_demo"), not(feature = "elf_exec_demo"), not(feature = "pf_demo"), feature = "virtio_probe"))]
     {
         let _ = arbiter;
         let ok = virtio_probe::run();
         println!("[virtio] probe result: {}", ok);
         halt()
     }
-    #[cfg(all(not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
+    #[cfg(all(not(feature = "preempt_demo"), not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
             not(feature = "virtio_probe"), feature = "vbe_desktop"))]
     {
         let _ = arbiter;
         desktop::run();
     }
-    #[cfg(all(not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
+    #[cfg(all(not(feature = "preempt_demo"), not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
                 not(feature = "virtio_probe"), not(feature = "vbe_desktop"),
                 feature = "user_demo"))]
     {
         let _ = arbiter;
         user::demo();
     }
-    #[cfg(all(not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
+    #[cfg(all(not(feature = "preempt_demo"), not(feature = "elf_exec_demo"), not(feature = "pf_demo"),
                 not(feature = "virtio_probe"), not(feature = "vbe_desktop"),
                 not(feature = "user_demo")))]
     start_preemption(arbiter)

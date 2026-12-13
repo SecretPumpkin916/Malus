@@ -93,6 +93,8 @@ rustc --test --edition 2021 src/process_core.rs -o /tmp/malus-process-test
 /tmp/malus-process-test --test-threads=1
 rustc --test --edition 2021 src/fork_core.rs -o /tmp/malus-fork-test
 /tmp/malus-fork-test --test-threads=1
+rustc --test --edition 2021 src/sched_core.rs -o /tmp/malus-sched-test
+/tmp/malus-sched-test --test-threads=1
 rustc --test --edition 2021 src/vmm_core.rs -o /tmp/malus-vmm-test
 /tmp/malus-vmm-test --test-threads=1
 rustc --test --edition 2021 src/vbe.rs -o /tmp/malus-vbe-test
@@ -110,7 +112,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -120,7 +122,7 @@ cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
 
 [tasks.clean]
 description = "Remove build output"
-run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
+run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
 
 [tasks.all]
 description = "Check, test and boot"
@@ -214,5 +216,14 @@ run = """
 CARGO_TARGET_DIR=target-fork cargo build --features fork_demo
 timeout 15 qemu-system-x86_64 -m 128M -display none -no-reboot \
   -kernel target-fork/x86_64-malus/debug/malus \
+  -serial stdio || true
+"""
+
+[tasks.preempt-test]
+description = "Prove ring-3 preemption: timer switches two CR3 processes with isolated registers"
+run = """
+CARGO_TARGET_DIR=target-preempt cargo build --features preempt_demo
+timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -kernel target-preempt/x86_64-malus/debug/malus \
   -serial stdio || true
 """

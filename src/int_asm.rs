@@ -290,3 +290,66 @@ fault_entry:
 "#,
     options(att_syntax),
 );
+
+// Ring-3-capable timer stub.  Separate global_asm block so it is assembled
+// only in the preempt demo: it calls `user_timer_dispatch`, which exists only
+// under that feature, and an unconditional reference broke the default link.
+#[cfg(feature = "preempt_demo")]
+core::arch::global_asm!(
+    r#"
+    .section .text, "ax"
+    .align 16
+
+    /* ---- periodic timer taken FROM RING 3: vector 0x20, iretq return ----
+     * A timer interrupt while CPL=3 makes the CPU switch to TSS.RSP0 and push
+     * a FIVE-word frame: SS, RSP, RFLAGS, CS, RIP (top of stack = RIP).  The
+     * ring0-only timer_entry is wrong here: it restores with `ret`, which
+     * cannot reload CS/RPL or the user RSP.  This stub:
+     *   - pushes 15 GPRs so the stack holds the full 160-byte frame
+     *     (rax..r15, then rip/cs/rflags/rsp/ss) in sched_core's word order;
+     *   - hands the frame base to Rust, which saves it, round-robins, copies
+     *     the incoming frame back here and switches CR3 (kernel is mapped in
+     *     every space, so code+stack stay live across CR3);
+     *   - restores the GPRs and `iretq`s.  iretq sees CS RPL=3 and pops
+     *     SS/RSP too, landing in the next process at ring 3.
+     * The interrupt gate keeps IF off for the whole switch: atomic. */
+    .global user_timer_entry
+user_timer_entry:
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq %rsp, %rdi                 /* rdi = 160-byte frame base */
+    call user_timer_dispatch
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    iretq
+"#,
+    options(att_syntax),
+);

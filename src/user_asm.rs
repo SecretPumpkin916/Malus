@@ -609,6 +609,30 @@ sh_ps_out:  .ascii "  PID STATE    CR3      GEN\n  1   Running  0x40000000 0\n"
     .equ sh_ps_out_len, . - sh_ps_out
     .global user_shell_end
 user_shell_end:
+
+    /* ---- preempt demo: two ring-3 spinners, one per address space ----
+     * Pure callee-saved counter, no stack use, no syscalls: the timer stub
+     * can interrupt at any instruction and the full frame round-trips.  r12
+     * is seeded per process before first entry; each tick it grows, and the
+     * kernel prints the saved value on every switch.  Two independent r12
+     * streams prove the register image was restored per process, not shared.
+     * A tiny delay loop keeps the serial line from being flooded: the counter
+     * advances in visible steps between timer preemptions. */
+    .align 16
+    .global user_spin
+    .type user_spin, @function
+user_spin:
+    /* r12 arrives seeded from sched_core (distinct high word per process).
+     * Never reset it here — that would erase the per-process identity and
+     * make two address spaces look like one stream. */
+1:  incq %r12
+    movq $20000, %r13
+2:  decq %r13
+    jnz 2b
+    jmp 1b
+    .size user_spin, .-user_spin
+    .global user_spin_end
+user_spin_end:
 "#,
     options(att_syntax),
 );

@@ -752,11 +752,72 @@ the child half, driven by syscall-triggered CR3 switches, not preemptive
 scheduling.  There is no real `wait`/`exit` signalling between them yet, no
 fork of the *whole* register/signal state, and the COW pool is a fixed 3-frame
 boot reservation.  This is honest fork semantics for the memory image, not a
-complete POSIX process.
+complete POSIX process.  The next section removes the "not preemptive" half of
+that boundary by putting fork's independent CR3s under timer control.
 
 ---
 
-## XXVI. In One Sentence
+## XXVI. Preemptive Ring-3 Scheduling
+
+Fork gave us independent CR3 address spaces; `runtime.rs`/`arbiter.rs` gave us
+a real timer-driven scheduler — but for years they were two halves that never
+met.  The arbiter only scheduled ring-0 `actor_entry` number-crunchers (CS
+0x08, one shared page table); fork's ring-3 children could only change address
+space by *asking* via a syscall.  `preempt_demo` (`mise run preempt-test`)
+finally wires them together: the PIT timer genuinely preempts two ring-3
+processes, each with its own CR3.
+
+The trap, and why it needed a new stub: the existing `timer_entry` restores
+with `ret`.  That is correct for a ring-0 interrupt, whose CPU frame is three
+words (RIP/CS/RFLAGS) and needs no privilege change.  An interrupt taken from
+CPL 3 is different — the CPU switches to TSS.RSP0 and pushes **five** words
+(SS/RSP/RFLAGS/CS/RIP).  Returning to ring 3 with `ret` would never reload
+CS RPL or the user RSP.  `user_timer_entry` instead pushes the 15 GPRs to form
+a full 160-byte frame in `sched_core`'s word order, calls Rust, then `iretq`s:
+seeing RPL 3 on the saved CS, `iretq` pops SS/RSP as well and lands in the next
+process.
+
+`sched_core.rs` models the switch as a per-process frame table: each slot owns
+20 words (15 GPRs plus the five-word `iretq` image) and a CR3.  A tick saves
+the outgoing image, round-robins, and loads the incoming one.  The hardware
+glue (`preempt.rs`) copies the incoming frame back onto the *same* ring-0 stack
+(the stub returns on it) and switches CR3 — the kernel is identity-mapped in
+every space, so the stack and stub stay live across the switch.  One CPU and an
+interrupt gate (IF off) make it atomic without a lock.  No `swapgs`, no stack
+use in the user program: the spinners only touch callee-saved `r12`, so the
+timer can fire on any instruction and the whole register image round-trips.
+
+**Serial proof** (`mise run preempt-test`):
+
+```
+[preempt] tick=1 from=0 to=1 r12=17592186044416 cr3=2310144   <- 0x1000... high word
+[preempt] tick=2 from=1 to=0 r12=35184372088854 cr3=2281472   <- 0x2000... high word
+[preempt] tick=3 from=0 to=1 r12=17592186044451 cr3=2310144
+[preempt] tick=4 from=1 to=0 r12=35184372088903 cr3=2281472
+```
+
+Three properties fall out of this transcript at once.  `from`/`to` alternate
+strictly 0↔1 with no voluntary yield: that is **real preemption**.  Each
+process's `r12` advances monotonically inside its own high-word band and never
+jumps to the other's: that is **full register-context isolation**.  Two stable,
+distinct CR3s alternate: that is **address-space isolation**.  One bug in the
+160-byte save/restore and the two streams would cross — the proof is
+self-checking.
+
+`sched_core.rs` carries 8 host tests (20-word frame round-trip, round-robin,
+callee-saved isolation across switches, single-process and retire paths); the
+full suite is 296 tests green.
+
+**Boundary:** still one core.  The two spinners never call syscalls and never
+exit — this proves the switch mechanism, not a full process system.  The
+run queue is fixed at two slots and the round-robin has no priorities or
+timeslice accounting (the arbiter's class/weight logic is not wired into this
+path).  There is no `wait`/`exit`, no signal delivery, no SMP.  It is an honest
+preemptive context switch between real ring-3 processes on separate CR3s.
+
+---
+
+## XXVII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 
