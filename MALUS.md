@@ -863,13 +863,73 @@ suite: 300 tests green.
 
 **Boundary:** still one core, two fixed processes.  The class is assigned at
 install time by the demo, not declared through a syscall; there is no
-re-nicing, no timeslice preemption within a class, no `wait`/`exit`, no SMP.
-This proves the QoS contract reaches the ring-3 switch path, not that a full
-CFS scheduler exists.
+re-nicing, no timeslice preemption within a class, no `wait`/`exit` (§XXVIII
+adds those), no SMP.  This proves the QoS contract reaches the ring-3 switch
+path, not that a full CFS scheduler exists.
 
 ---
 
-## XXVIII. In One Sentence
+## XXVIII. Process lifecycle — a ring-3 process can die
+
+Fork creates address spaces, the timer preempts them, and vruntime weights
+them — but until now a running process could never *exit*.  `process_core`
+had a full `exit → Zombie → wait → reap` state machine and `syscalls.rs`
+reserved `OP_EXIT`/`OP_WAIT`, yet both were host-only toys: the ring-3
+spinners looped forever and the exit state machine was never connected to the
+run queue.  The process-system trilogy (birth, scheduling, death) was missing
+its last act.
+
+`lifecycle_demo` completes it, and the exit is genuinely initiated by user
+mode, not simulated by a kernel timer:
+
+- The child spinner runs six rounds under normal timer preemption, then loads
+  `0xFEEDFACEDEADBEEF` into rax and executes `int $0x80`.  The 0x80 IDT gate is
+  **DPL 3**, so a CPL-3 process can actually reach it (a DPL-0 gate would #GP).
+- The software trap pushes the same five-word CPU frame as the timer, so the
+  exit stub reuses the 160-byte-frame / `iretq` discipline — but a software
+  `int` needs no 8259 ack, unlike IRQ0.
+- `lifecycle_core.rs` (host-testable) is the bridge: `exit(pid, code)` keeps
+  the process-table entry as **Zombie** (so the code survives) while retiring
+  the scheduling slot at once (so no tick resumes a dead process); `wait(parent)`
+  reaps the Zombie, returns the code, frees the entry.  The timer and exit
+  stubs share this one table — that is why a stray tick cannot resurrect the
+  child.
+
+**Serial proof** (`mise run lifecycle-test`):
+
+```
+[life] tick=1 r12=0x2000... cr3=2453504 runnable=2 exited=0   <- child preempted
+[life] tick=2 r12=0x1000... cr3=2424832 runnable=2 exited=0   <- parent preempted
+[life] tick=3 r12=0x2000... cr3=2453504 runnable=2 exited=0
+[life] EXIT trap: code=18369614221520256751 current_pid=2     <- int 0x80, code
+[life] process 2 -> Zombie (exit_code kept)
+[life] parent wait reaped pid=2 code=18369614221520256751 match=1
+[life] switched to surviving parent, runnable=1
+[life] tick=4 r12=0x1000... cr3=2424832 runnable=1 exited=1    <- converged
+...
+```
+
+`code = 0xFEEDFACEDEADBEEF` matches the recovered value exactly (`match=1`).
+Over 9529 ticks: **zero faults, exactly one exit, one reap**, and all 9526
+post-exit ticks report `runnable=1` — the dead process never runs again.
+This is an honest lifecycle: the child dies by its own trap, the parent reaps
+it through the real state machine, and the run queue provably converges.
+
+`lifecycle_core.rs` carries 8 host tests (Zombie + slot retirement, code kept
+until wait, double-exit refused, scheduling convergence, slot reuse, full
+sequence) on top of the real `process_core`/`sched_core` pulled in by path.
+Full suite: 328 tests green.
+
+**Boundary:** one core, two fixed processes, the exit code is a constant in
+the demo program.  The parent reaps synchronously inside the exit trap (no
+blocking `wait` syscall that parks a process and wakes it later); no signal
+delivery, no exit status propagated to a shell, no SMP.  This proves the
+lifecycle state machine is wired into the ring-3 switch path, not that a full
+POSIX process system exists.
+
+---
+
+## XXIX. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

@@ -633,6 +633,32 @@ user_spin:
     .size user_spin, .-user_spin
     .global user_spin_end
 user_spin_end:
+
+    /* ---- lifecycle demo: a spinner that voluntarily exits ----
+     * Behaves like user_spin for a few rounds (so the serial trace shows it
+     * being preempted normally), then loads an exit code into rax and traps
+     * to ring 0 with `int $0x80`.  r14 counts the remaining rounds; r12 keeps
+     * the per-process identity so the trace stays self-checking.  Once the
+     * trap fires this process never returns — the kernel retires it and
+     * iretqs into the surviving parent. */
+    .align 16
+    .global user_exit_spin
+    .type user_exit_spin, @function
+user_exit_spin:
+    movq $6, %r14                   /* six spin rounds before exit */
+1:  incq %r12
+    movq $20000, %r13
+2:  decq %r13
+    jnz 2b
+    decq %r14
+    jnz 1b
+    movabsq $0xFEEDFACEDEADBEEF, %rax  /* exit code */
+    int $0x80                       /*自愿退出 → user_exit_dispatch */
+    hlt                             /* unreachable: never resumed */
+3:  jmp 3b
+    .size user_exit_spin, .-user_exit_spin
+    .global user_exit_spin_end
+user_exit_spin_end:
 "#,
     options(att_syntax),
 );

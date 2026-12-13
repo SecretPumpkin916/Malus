@@ -292,9 +292,9 @@ fault_entry:
 );
 
 // Ring-3-capable timer stub.  Separate global_asm block so it is assembled
-// only in the preempt demo: it calls `user_timer_dispatch`, which exists only
-// under that feature, and an unconditional reference broke the default link.
-#[cfg(feature = "preempt_demo")]
+// only when a ring-3 demo is active: it calls `user_timer_dispatch`, provided
+// by preempt.rs (preempt_demo) or lifecycle.rs (lifecycle_demo), never both.
+#[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo"))]
 core::arch::global_asm!(
     r#"
     .section .text, "ax"
@@ -333,6 +333,65 @@ user_timer_entry:
 
     movq %rsp, %rdi                 /* rdi = 160-byte frame base */
     call user_timer_dispatch
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    iretq
+"#,
+    options(att_syntax),
+);
+
+// Ring-3 voluntary exit stub: `int $0x80` from CPL 3.  Same five-word CPU
+// frame as a timer interrupt (SS/RSP/RFLAGS/CS/RIP on TSS.RSP0), so the same
+// push-15-GPR / 160-byte-frame / iretq discipline applies.  The difference is
+// semantic: the dispatch retires the current process and iretqs into the next
+// one instead of saving the outgoing frame for a later resume.  Feature-gated
+// because `user_exit_dispatch` only exists under lifecycle_demo.
+#[cfg(feature = "lifecycle_demo")]
+core::arch::global_asm!(
+    r#"
+    .section .text, "ax"
+    .align 16
+
+    /* ---- voluntary process exit: vector 0x80 (DPL 3), iretq return ----
+     * rax carries the exit code on entry.  The stub builds the same 160-byte
+     * frame as the timer path, then calls Rust, which reads rax as the code,
+     * marks the process Zombie, reaps it via the parent's wait, copies the
+     * next runnable frame back here and switches CR3.  iretq lands in that
+     * process at ring 3.  No PIC ack: `int` is a software trap, not an IRQ. */
+    .global user_exit_entry
+user_exit_entry:
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq %rsp, %rdi                 /* rdi = 160-byte frame base */
+    call user_exit_dispatch
 
     popq %rax
     popq %rbx
