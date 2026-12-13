@@ -225,6 +225,55 @@ user_cow_program:
     .global user_cow_program_end
 user_cow_program_end:
 
+    /* ---- fork + copy-on-write across two address spaces ----
+     * space0 runs user_fork_parent: it reads the shared magic, writes a new
+     * value (raising #PF which splits space0's COW page into a private frame),
+     * then calls OP_FORK.  The kernel forks space0 into space1, switches CR3,
+     * and resets RIP to USER_VBASE.  user_fork_child (loaded into space1's
+     * code frame) then reads the same VA -- it must still see the ORIGINAL
+     * magic, proving the child kept the untouched shared frame. */
+    .align 16
+    .global user_fork_parent
+    .type user_fork_parent, @function
+user_fork_parent:
+    movq 0x40007000, %r9           /* shared magic via COW VA */
+    movq %r9, %rdi                 /* report original magic */
+    movq $2, %rax
+    syscall
+    movq $9, %rax                  /* OP_FORK: clone space0 into space1 */
+    syscall                        /* returns child pid in rax; no CR3 switch */
+    movabsq $0xFEEDFACEDEADBEEF, %r8
+    movq %r8, 0x40007000           /* COW fault -> parent gets private frame */
+    movq 0x40007000, %r10          /* parent now sees the new value */
+    movq %r10, %rdi                /* report parent's post-write value */
+    movq $2, %rax
+    syscall
+    movq $10, %rax                 /* OP_EXEC -> kernel swaps CR3 into child */
+    syscall
+    movq $0, %rax                  /* unreachable fallback */
+    syscall
+1:  hlt
+    jmp 1b
+    .size user_fork_parent, .-user_fork_parent
+    .global user_fork_parent_end
+user_fork_parent_end:
+
+    .align 16
+    .global user_fork_child
+    .type user_fork_child, @function
+user_fork_child:
+    movq 0x40007000, %r11          /* must be ORIGINAL magic, not parent's write */
+    movq %r11, %rdi                /* report child's view */
+    movq $2, %rax
+    syscall
+    movq $0, %rax                  /* OP_EXIT */
+    syscall
+1:  hlt
+    jmp 1b
+    .size user_fork_child, .-user_fork_child
+    .global user_fork_child_end
+user_fork_child_end:
+
     /* ---- deliberate violation: read kernel memory from ring 3 ----
      * The kernel's huge page is supervisor-only; this must raise #PF that
      * reaches the kernel fault handler instead of double-faulting. */

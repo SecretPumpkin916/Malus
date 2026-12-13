@@ -101,8 +101,25 @@ impl ProcessTable {
         Ok(())
     }
 
-    /// Fork: child inherits parent's CR3 and generation, starts Ready.
-    pub fn fork(&mut self, parent: u32) -> Result<u32, Error> {
+    /// Fork: child gets its own CR3 (a distinct address space) and inherits
+    /// the parent's generation, starting Ready.  `parent_cr3` is checked so a
+    /// caller cannot fork a process whose space was never built.
+    pub fn fork(&mut self, parent: u32, child_cr3: u64) -> Result<u32, Error> {
+        let (parent_cr3, generation) = {
+            let p = self.get(parent)?;
+            (p.cr3, p.generation)
+        };
+        if parent_cr3 == 0 { return Err(Error::NoParent); }
+        let child = self.spawn(parent, child_cr3)?;
+        self.get_mut(child)?.generation = generation;
+        self.forks += 1;
+        Ok(child)
+    }
+
+    /// Legacy fork that shares the parent's CR3 — kept only for the
+    /// host-side state-machine tests that do not model real address spaces.
+    #[cfg(test)]
+    pub fn fork_shared(&mut self, parent: u32) -> Result<u32, Error> {
         let (cr3, generation) = {
             let p = self.get(parent)?;
             (p.cr3, p.generation)
@@ -168,14 +185,22 @@ mod tests {
     }
 
     #[test]
-    fn fork_inherits_address_space() {
+    fn fork_gives_child_independent_cr3() {
         let mut t = ProcessTable::new();
         let p = t.spawn(0, 0x2000).unwrap();
         t.get_mut(p).unwrap().generation = 3;
-        let c = t.fork(p).unwrap();
+        let c = t.fork(p, 0x4000).unwrap();
         assert_eq!(t.get(c).unwrap().parent, p);
-        assert_eq!(t.get(c).unwrap().cr3, 0x2000);
+        assert_eq!(t.get(c).unwrap().cr3, 0x4000);
+        assert_ne!(t.get(c).unwrap().cr3, t.get(p).unwrap().cr3);
         assert_eq!(t.get(c).unwrap().generation, 3);
+    }
+
+    #[test]
+    fn fork_refuses_missing_parent_space() {
+        let mut t = ProcessTable::new();
+        let p = t.spawn(0, 0).unwrap();
+        assert_eq!(t.fork(p, 0x4000), Err(Error::NoParent));
     }
 
     #[test]
@@ -191,7 +216,7 @@ mod tests {
     fn exit_wait_lifecycle() {
         let mut t = ProcessTable::new();
         let p = t.spawn(0, 0).unwrap();
-        let c = t.fork(p).unwrap();
+        let c = t.fork_shared(p).unwrap();
         t.exit(c, 42).unwrap();
         assert_eq!(t.get(c).unwrap().state, State::Zombie);
         assert_eq!(t.wait(p).unwrap(), (c, 42));

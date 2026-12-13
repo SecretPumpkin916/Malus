@@ -27,6 +27,7 @@ mod heap_core;
 mod pmm_core;
 mod persist_core;
 mod process_core;
+mod fork_core;
 mod vmm_core;
 mod storage_bridge;
 mod elf_loader;
@@ -347,7 +348,7 @@ fn self_check() -> Arbiter {
             if persist_core::decode(&image[..len], &mut back).is_ok() {
                 let mut pt = process_core::ProcessTable::new();
         let root = pt.spawn(0, 0x4000_0000).unwrap_or(0);
-        let child = pt.fork(root).unwrap_or(0);
+        let child = pt.fork(root, 0x4000_1000).unwrap_or(0);
         let _ = pt.exit(child, 0);
         let _ = pt.wait(root);
         let mut vm = vmm_core::Vmm::new();

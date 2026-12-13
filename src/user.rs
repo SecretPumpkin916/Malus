@@ -67,8 +67,16 @@ pub unsafe fn prepare_user() -> bool {
         fn user_cow_program();
         #[cfg(feature = "cow_demo")]
         fn user_cow_program_end();
+        #[cfg(feature = "fork_demo")]
+        fn user_fork_parent();
+        #[cfg(feature = "fork_demo")]
+        fn user_fork_parent_end();
+        #[cfg(feature = "fork_demo")]
+        fn user_fork_child();
+        #[cfg(feature = "fork_demo")]
+        fn user_fork_child_end();
     }
-    #[cfg(not(feature = "space_demo"))]
+    #[cfg(not(any(feature = "space_demo", feature = "fork_demo")))]
     if !paging::install_user_page() {
         io::raw_str("[user] install_user_page FAILED\n");
         return false;
@@ -178,6 +186,28 @@ pub unsafe fn prepare_user() -> bool {
                      crate::spaces::code_frame(1));
         return true;
     }
+    #[cfg(feature = "fork_demo")]
+    {
+        // Only build space0 now; space1 stays free so OP_FORK can clone it.
+        // Its code frame is static storage, so the child program can be copied
+        // in even before the space is built.
+        if !crate::spaces::build_one(0) {
+            io::raw_str("[user] fork: space build failed\n");
+            return false;
+        }
+        copy_program(user_fork_parent as *const u8, user_fork_parent_end as *const u8,
+                     crate::spaces::code_frame(0));
+        copy_program(user_fork_child as *const u8, user_fork_child_end as *const u8,
+                     crate::spaces::code_frame(1));
+        // The shared COW page lives only in space0 for now.  OP_FORK clones
+        // space0's PTEs into space1, so the child inherits the same frame.
+        const FORK_MAGIC: u64 = 0x1122_3344_5566_7788;
+        if !crate::pf::cow_setup_in_space(0, FORK_MAGIC) {
+            io::raw_str("[user] fork: cow page setup failed\n");
+            return false;
+        }
+        return true;
+    }
     #[cfg(not(feature = "space_demo"))]
     {
         #[cfg(feature = "cow_demo")]
@@ -227,7 +257,7 @@ pub unsafe fn enter_user_at(entry: u64) -> ! {
     extern "C" {
         fn user_jump(frame: *const UserFrame) -> !;
     }
-    #[cfg(feature = "space_demo")]
+    #[cfg(any(feature = "space_demo", feature = "fork_demo"))]
     {
         crate::spaces::switch(0);
         io::raw_str("[user] space0 CR3 loaded\n");
@@ -251,6 +281,8 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
     static mut PROCS: crate::process_core::ProcessTable =
         crate::process_core::ProcessTable::new();
     static mut VM: crate::vmm_core::Vmm = crate::vmm_core::Vmm::new();
+    #[cfg(feature = "fork_demo")]
+    static mut FORK_CHILD: usize = usize::MAX;
     let n = USER_SYSCALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
     let opcode = unsafe { *(frame_base as *const u64) }; // slot 0: rax
     let arg = unsafe { *((frame_base + 8) as *const u64) }; // slot 1: rdi
@@ -341,25 +373,98 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
         }
         return used as u64;
     }
-    // opcode 9 == fork: create a child process inheriting our CR3 and
-    // generation.  The child PID is the return value (0 = parent in POSIX,
-    // but here we hand the parent the PID so the shell can wait on it).
+    // opcode 9 == fork: create a child process.
     if opcode == OP_FORK {
         let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
         if procs.get(1).is_err() {
-            let _ = procs.spawn(0, 0); // PID 1 = init
+            #[cfg(feature = "fork_demo")]
+            let _ = procs.spawn(0, unsafe { crate::spaces::cr3(0) }); // PID 1 = init, real space
+            #[cfg(not(feature = "fork_demo"))]
+            let _ = procs.spawn(0, 0); // PID 1 = init (legacy)
         }
-        let cr3 = unsafe { crate::spaces::cr3(0) };
-        return procs.fork(1).map(|p| p as u64).unwrap_or(DENIED);
+        #[cfg(feature = "fork_demo")]
+        {
+            // Real fork: clone space0's page table into a fresh space1.  The
+            // child inherits the shared COW page (same frame, COW bit set in
+            // both tables).  Then point the child's code/stack PTEs at its own
+            // frames so USER_VBASE runs the child program on its own stack.
+            let child = match unsafe { crate::spaces::fork_space(0) } {
+                Some(c) => c,
+                None => {
+                    io::raw_str("[fork] no free address space\n");
+                    return DENIED;
+                }
+            };
+            unsafe {
+                let child_pt = crate::spaces::pt_frame(child);
+                // Code PTE: child's own code frame, present+user+writable.
+                let code = crate::spaces::code_frame(child)
+                    | crate::paging_core::PRESENT
+                    | crate::paging_core::WRITABLE
+                    | crate::paging_core::USER;
+                crate::spaces::set_pte_in(child_pt, crate::spaces::USER_VBASE, code);
+                // Stack PTE: child's own stack frame.
+                let stack = crate::spaces::stack_frame(child)
+                    | crate::paging_core::PRESENT
+                    | crate::paging_core::WRITABLE
+                    | crate::paging_core::USER;
+                crate::spaces::set_pte_in(child_pt,
+                    crate::spaces::USER_VBASE + crate::paging_core::PAGE, stack);
+            }
+            let child_cr3 = unsafe { crate::spaces::cr3(child) };
+            io::raw_str("[fork] child space="); io::raw_u64(child as u64);
+            io::raw_str(" cr3="); io::raw_u64(child_cr3);
+            io::raw_str(" forks="); io::raw_u64(procs.forks as u64);
+            io::raw_byte(b'\n');
+            let pid = match procs.fork(1, child_cr3) {
+                Ok(p) => p,
+                Err(_) => return DENIED,
+            };
+            // Remember which space is the child so OP_EXEC can switch into it
+            // after the parent has done its COW write.  (Single-core demo: no
+            // true concurrent scheduling — the two halves run in sequence.)
+            unsafe { FORK_CHILD = child; }
+            io::raw_str("[fork] child ready, pid="); io::raw_u64(pid as u64);
+            io::raw_byte(b'\n');
+            return pid as u64; // parent sees child pid
+        }
+        #[cfg(not(feature = "fork_demo"))]
+        {
+            // No fork demo active: share the parent's CR3 (legacy behaviour).
+            let cr3 = unsafe { crate::spaces::cr3(0) };
+            return procs.fork(1, cr3).map(|p| p as u64).unwrap_or(DENIED);
+        }
     }
     // opcode 10 == exec: bump the generation of PID 1, resetting its image.
     if opcode == OP_EXEC {
-        let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
-        let cr3 = unsafe { crate::spaces::cr3(0) };
-        return match procs.exec(1, cr3) {
-            Ok(()) => procs.get(1).map(|p| p.generation).unwrap_or(0),
-            Err(_) => DENIED,
-        };
+        #[cfg(feature = "fork_demo")]
+        {
+            // Parent finished its COW write; switch into the forked child and
+            // reset sysretq RIP to USER_VBASE, which resolves to the child's
+            // code frame (running user_fork_child).
+            let child = unsafe { FORK_CHILD };
+            if child == usize::MAX {
+                io::raw_str("[fork] exec before fork\n");
+                return DENIED;
+            }
+            unsafe {
+                *((frame_base + 4 * 8) as *mut u64) = crate::spaces::USER_VBASE;
+                crate::spaces::switch(child);
+            }
+            io::raw_str("[fork] switched into child space=");
+            io::raw_u64(child as u64);
+            io::raw_byte(b'\n');
+            return 0;
+        }
+        #[cfg(not(feature = "fork_demo"))]
+        {
+            let procs = unsafe { &mut *core::ptr::addr_of_mut!(PROCS) };
+            let cr3 = unsafe { crate::spaces::cr3(0) };
+            return match procs.exec(1, cr3) {
+                Ok(()) => procs.get(1).map(|p| p.generation).unwrap_or(0),
+                Err(_) => DENIED,
+            };
+        }
     }
     // opcode 11 == wait: reap our oldest zombie child.
     if opcode == OP_WAIT {

@@ -12,6 +12,7 @@
 //! CR3 on the kernel stack and `sysretq` straight into the other process.
 
 use crate::paging_core::*;
+use crate::pf_core::PTE_COW;
 
 pub const NUM_SPACES: usize = 2;
 
@@ -94,7 +95,43 @@ impl Space {
     pub fn cr3(&self) -> u64 { Self::phys(&self.pml4) }
     pub fn code_frame(&self) -> u64 { Self::phys(&self.code) }
     pub fn stack_frame(&self) -> u64 { Self::phys(&self.stack) }
+    pub fn pt_frame(&self) -> u64 { Self::phys(&self.pt) }
     pub fn is_built(&self) -> bool { self.built }
+
+    /// Fork this space into `child`: clone every present user PTE so both
+    /// tables point at the same physical frames, then mark each writable
+    /// page copy-on-write in *both* tables.  The first store from either side
+    /// will trap and give that side a private frame (handled in `pf.rs`).
+    /// Returns false if either space is not built.
+    pub fn fork_into(&mut self, child: &mut Space) -> bool {
+        if !self.built || !child.built { return false; }
+        for i in 0..ENTRIES {
+            let pte = self.pt.0[i];
+            if pte & PRESENT == 0 { continue; }
+            if pte & WRITABLE != 0 {
+                let shared = (pte & !WRITABLE) | PTE_COW;
+                self.pt.0[i] = shared;
+                child.pt.0[i] = shared;
+            } else {
+                child.pt.0[i] = pte;
+            }
+        }
+        true
+    }
+
+    /// Read the raw PTE for a virtual address in this space.
+    pub fn pte(&self, vaddr: u64) -> u64 {
+        if !self.built { return 0; }
+        self.pt.0[pt_index(vaddr)]
+    }
+
+    /// Rewrite this space's PTE at `vaddr` (used by the COW repair path once
+    /// it knows which space is active).
+    pub unsafe fn set_pte(&mut self, vaddr: u64, pte: u64) -> bool {
+        if !self.built { return false; }
+        self.pt.0[pt_index(vaddr)] = pte;
+        true
+    }
 }
 
 pub const USER_VBASE: u64 = 0x0000_0000_4000_0000;
@@ -111,9 +148,46 @@ pub fn build_all() -> bool {
     true
 }
 
+/// Build just one space, leaving the others free for a later `fork_space`.
+pub fn build_one(i: usize) -> bool {
+    if i >= NUM_SPACES { return false; }
+    unsafe { SPACES[i].build() }
+}
+
 pub fn cr3(i: usize) -> u64 { unsafe { SPACES[i].cr3() } }
 pub fn code_frame(i: usize) -> u64 { unsafe { SPACES[i].code_frame() } }
 pub fn stack_frame(i: usize) -> u64 { unsafe { SPACES[i].stack_frame() } }
+pub fn pt_frame(i: usize) -> u64 { unsafe { SPACES[i].pt_frame() } }
+pub fn pte(i: usize, vaddr: u64) -> u64 { unsafe { SPACES[i].pte(vaddr) } }
+
+/// Fork parent space `p` into a free slot; returns the child index.
+pub unsafe fn fork_space(p: usize) -> Option<usize> {
+    let child = (0..NUM_SPACES).find(|&i| i != p && !SPACES[i].is_built())?;
+    // fork_into needs a built child table to write into; build it now, then
+    // overwrite its user PTEs with a clone of the parent's.
+    if !SPACES[child].build() { return None; }
+    if !SPACES[p].fork_into(&mut SPACES[child]) { return None; }
+    Some(child)
+}
+
+/// Rewrite a PTE in the space identified by its PT frame address.  COW repair
+/// calls this after locating the active PT; returns false if no space matches.
+pub unsafe fn set_pte_in(pt: u64, vaddr: u64, value: u64) -> bool {
+    for i in 0..NUM_SPACES {
+        if SPACES[i].is_built() && SPACES[i].pt_frame() == pt {
+            return SPACES[i].set_pte(vaddr, value);
+        }
+    }
+    false
+}
+
+/// Which space is currently mapped, by reading CR3.  Used by the COW handler
+/// to repair the right page table when a ring-3 store faults.
+pub fn active_space() -> Option<usize> {
+    let cr3: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nostack)); }
+    (0..NUM_SPACES).find(|&i| unsafe { SPACES[i].is_built() && SPACES[i].cr3() == cr3 })
+}
 
 /// Switch CR3.  Call only from kernel code on a stack mapped in every space.
 pub unsafe fn switch(i: usize) {

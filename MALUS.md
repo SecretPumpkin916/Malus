@@ -697,14 +697,66 @@ into VA A, then reports both views through `OP_IDENTITY`.  Serial output:
 VA B still sees the original magic after VA A was rewritten — the two views
 have genuinely diverged.  This is the substrate a real `fork` needs: clone the
 parent's PTEs with COW set, let either process write, copy only the touched
-frames.  What is still missing for `fork` itself is a second page table rooted
-in its own CR3 (the `space_demo` already has independent CR3s, so the two
-halves now exist and only need wiring).  Host suite: 266 tests green, including
-6 new COW classification/bit tests.
+frames.  Host suite: 266 tests green, including 6 new COW classification/bit
+tests.  §XXV wires that substrate into a real `fork`.
 
 ---
 
-## XXV. In One Sentence
+## XXV. Fork — copy-on-write across address spaces
+
+`fork_demo` (`mise run fork-test`) turns the COW substrate into an actual
+process split.  Two pieces that had been developed separately are now wired
+together: `spaces.rs` can build multiple independent CR3 page tables (from the
+`space_demo`), and `pf.rs` can repair a COW store (from `cow_demo`).  The new
+`fork_core.rs` models the page-table semantics on the host; the glue makes it
+real in hardware.
+
+**What fork does here:**
+1. `prepare_user()` builds **only space0** and installs the shared COW page
+   (`0x4000_7000`, one magic frame, COW bit set, read-only) in its PT.
+2. Ring 3 (space0) reads the magic, then issues `OP_FORK` (syscall 9).
+   `spaces::fork_space(0)` builds a fresh space1 and clones every present user
+   PTE from space0 — so both PTEs point at the **same** magic frame with COW
+   set.  The child's code/stack PTEs are repointed at its own frames so
+   `USER_VBASE` runs the child program.  `process_core::fork` registers PID 2
+   with the child CR3 (a genuine independent address space, not a shared CR3).
+3. The parent stores to the shared page: `#PF(P=1,W=1,U=1)` fires, `cow_copy`
+   detects the active space via CR3, copies the frame into the private COW
+   pool, and rewrites **only space0's** PTE to writable.  The parent now sees
+   its new word; space1's PTE still points at the untouched original.
+4. `OP_EXEC` (syscall 10) switches CR3 into space1 and resets the `sysretq`
+   RIP to `USER_VBASE`.  The child reads the same VA and reports the **original**
+   magic — proving the parent's write never leaked across the fork.
+
+**Serial proof** (`mise run fork-test`):
+
+```
+[pf] fork cow page: space=0 frame=2306048 magic=1234605616436508552
+[syscall] n=1 op=2 rdi=1234605616436508552 ...   <- parent: original magic
+[fork] child space=1 cr3=2375680; child ready, pid=2
+[pf]   cow copied vaddr=1073770496 old=2306048 -> new=2310144 slot=2
+[syscall] n=3 op=2 rdi=18369614221520256751 ...  <- parent after write: new word
+[fork] switched into child space=1
+[syscall] n=5 op=2 rdi=1234605616436508552 ...   <- child: STILL original magic
+[user] ring-3 program exited; syscalls=5
+```
+
+Two address spaces, one virtual address, two different physical frames — the
+parent's write is invisible to the child.  That is copy-on-write `fork`.
+
+`fork_core.rs` carries 14 host tests (shared frames, COW marking on both sides,
+independent splits, refusal paths); the full suite is 280 tests green.
+
+**Boundary:** single-core, sequential execution — the parent half runs, then
+the child half, driven by syscall-triggered CR3 switches, not preemptive
+scheduling.  There is no real `wait`/`exit` signalling between them yet, no
+fork of the *whole* register/signal state, and the COW pool is a fixed 3-frame
+boot reservation.  This is honest fork semantics for the memory image, not a
+complete POSIX process.
+
+---
+
+## XXVI. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

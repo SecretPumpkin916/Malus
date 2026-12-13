@@ -176,10 +176,19 @@ unsafe fn user_demand_map(page: u64, write: bool, user: bool) -> bool {
 /// the original frame, so the write is invisible to them -- real copy-on-write
 /// semantics, enforced by the MMU and retried through `iretq`.
 unsafe fn cow_copy(page: u64) -> bool {
-    extern "C" { static mut user_pt: u8; }
-    let idx = pt_index(page);
-    let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
-    let old_pte = *pt.add(idx);
+    // The faulting page's PTE lives in the page table of the *active* space.
+    // When a fork child (its own CR3) writes a shared COW page, the PTE to
+    // rewrite is in that child's PT, not the boot user_pt.  Detect the active
+    // space via CR3 and fall back to the boot PT for the legacy cow_demo.
+    let active = crate::spaces::active_space();
+    let old_pte = match active {
+        Some(i) => crate::spaces::pte(i, page),
+        None => {
+            extern "C" { static mut user_pt: u8; }
+            let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
+            *pt.add(pt_index(page))
+        }
+    };
 
     // Re-check the software bit: classification only used the error code and
     // address.  A store to a present page without COW is a genuine violation.
@@ -212,7 +221,20 @@ unsafe fn cow_copy(page: u64) -> bool {
                                    FRAME as usize);
 
     // Preserve U/S and any other hardware flags; clear COW, add WRITABLE.
-    *pt.add(idx) = new_phys | (old_pte & !PTE_COW & 0xFFF) | WRITABLE;
+    let new_pte = new_phys | (old_pte & !PTE_COW & 0xFFF) | WRITABLE;
+    let wrote = match active {
+        Some(i) => crate::spaces::set_pte_in(crate::spaces::pt_frame(i), page, new_pte),
+        None => {
+            extern "C" { static mut user_pt: u8; }
+            let pt = core::ptr::addr_of_mut!(user_pt) as *mut u64;
+            *pt.add(pt_index(page)) = new_pte;
+            true
+        }
+    };
+    if !wrote {
+        io::raw_str("[pf]   cow: active PT not found\n");
+        return false;
+    }
     COW_COPIES += 1;
     core::arch::asm!("invlpg [{0}]", in(reg) page, options(nostack));
 
@@ -263,6 +285,42 @@ pub unsafe fn cow_setup(magic: u64) -> bool {
     io::raw_u64(src);
     io::raw_str(" magic=");
     io::raw_u64(magic);
+    io::raw_byte(b'\n');
+    true
+}
+
+/// Prepare a shared COW page inside an address space managed by `spaces`.
+/// Allocates one frame from the COW pool, fills it with `magic`, and installs
+/// it at `USER_COW_BASE` in `space`'s page table as present + user + COW,
+/// deliberately read-only.  A later `fork` copies this PTE into the child, so
+/// both spaces alias the same frame until one of them writes.
+pub unsafe fn cow_setup_in_space(space: usize, magic: u64) -> bool {
+    if !COW_READY {
+        let pmm = core::ptr::addr_of_mut!(COW_PMM);
+        let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+        if (*pmm).init(&mut *words).is_err() { return false; }
+        COW_READY = true;
+    }
+    let pmm = core::ptr::addr_of_mut!(COW_PMM);
+    let words = core::ptr::addr_of_mut!(COW_POOL_WORDS);
+    let slot = match (*pmm).alloc(&mut *words, 0) {
+        Some(s) => s,
+        None => return false,
+    };
+    let pool = core::ptr::addr_of!(COW_POOL) as usize as u64;
+    let src = pool + (slot as u64) * FRAME;
+    core::slice::from_raw_parts_mut(src as *mut u8, FRAME as usize).fill(0);
+    core::ptr::write_volatile(src as *mut u64, magic);
+
+    let base = pf_core::USER_COW_BASE;
+    let pte = src | PRESENT | USER | PTE_COW; // no WRITABLE
+    if !crate::spaces::set_pte_in(crate::spaces::pt_frame(space), base, pte) {
+        return false;
+    }
+    core::arch::asm!("invlpg [{0}]", in(reg) base, options(nostack));
+    io::raw_str("[pf] fork cow page: space="); io::raw_u64(space as u64);
+    io::raw_str(" frame="); io::raw_u64(src);
+    io::raw_str(" magic="); io::raw_u64(magic);
     io::raw_byte(b'\n');
     true
 }
