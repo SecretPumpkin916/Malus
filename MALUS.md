@@ -812,12 +812,64 @@ full suite is 296 tests green.
 exit — this proves the switch mechanism, not a full process system.  The
 run queue is fixed at two slots and the round-robin has no priorities or
 timeslice accounting (the arbiter's class/weight logic is not wired into this
-path).  There is no `wait`/`exit`, no signal delivery, no SMP.  It is an honest
-preemptive context switch between real ring-3 processes on separate CR3s.
+path — §XXVII closes exactly that gap).  There is no `wait`/`exit`, no signal
+delivery, no SMP.  It is an honest preemptive context switch between real
+ring-3 processes on separate CR3s.
 
 ---
 
-## XXVII. In One Sentence
+## XXVII. Weighted scheduling — the class contract meets the ring-3 path
+
+The arbiter has always derived a weight from `Class` (Background 16, Utility
+64, Standard 128, Interactive 256) and scheduled ring-0 actors by virtual
+runtime.  The ring-3 preemptor, meanwhile, ran a plain round-robin.  The class
+contract — Malus's founding idea — stopped at the privilege boundary.  §XXVII
+carries it all the way into real address spaces.
+
+Each `Slot` in `sched_core.rs` now holds a service class and a `vruntime`.  On
+every tick the outgoing process is charged `SLICE*1024/weight` virtual runtime,
+and the pick is the runnable slot with the **smallest vruntime**.  An
+Interactive process accumulates vruntime 16× slower than a Background one, so
+to keep their vruntimes aligned it must run 16× as often.  The 16:1 share is
+not a policy bolted on top — it falls out of the accounting, exactly as CFS
+derives share from `nice`.
+
+**Serial proof** (`mise run qos-test`, `qos_demo` feature):
+
+```
+[qos] process0=Interactive(w256) process1=Background(w16)
+[qos] expecting CPU share ~16:1, vruntime held equal
+[qos] tick=1 from=0 cls=3 w=256 vr=0     to=1 shares=0/1    cr3=2723840
+[qos] tick=2 from=1 cls=0 w=16  vr=0     to=0 shares=1/1    cr3=2695168
+[qos] tick=3 from=0 cls=3 w=256 vr=4096  to=0 shares=2/1    cr3=2695168
+[qos] tick=4 from=0 cls=3 w=256 vr=8192  to=0 shares=3/1    cr3=2695168
+...
+[qos] tick=7902 from=0 cls=3 w=256 vr=... to=0 shares=7437/465 cr3=2695168
+```
+
+`7437/465 = 15.994:1`, a 0.04% deviation from the ideal 16:1.  The first six
+lines show the mechanism in the small: process 0 (Interactive) is picked again
+and again (`to=0`) because its vruntime grows by only 4096 per tick, while
+Background must accumulate 65536 before it wins a pick.  Over 7902 ticks the
+two vruntimes stay aligned (the `vr` field converges) while the slice counts
+diverge 16-fold — share derived from accounting, not hand-assigned.
+
+`sched_core.rs` grows to 12 host tests: the weight table matches the contract,
+illegal classes are refused, `charge` is exactly inverse to weight, and a
+1700-tick simulation asserts the 16:1 share.  The original 8 frame/isolation
+tests still pass unchanged — equal-weight classes degrade to stable
+round-robin, so `preempt_demo`'s strict-alternation proof is preserved.  Full
+suite: 300 tests green.
+
+**Boundary:** still one core, two fixed processes.  The class is assigned at
+install time by the demo, not declared through a syscall; there is no
+re-nicing, no timeslice preemption within a class, no `wait`/`exit`, no SMP.
+This proves the QoS contract reaches the ring-3 switch path, not that a full
+CFS scheduler exists.
+
+---
+
+## XXVIII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

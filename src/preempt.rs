@@ -23,10 +23,25 @@
 //! interrupts off in the gate: the switch is atomic without a lock.
 
 use crate::io;
-use crate::sched_core::{R12, REGS, FrameTable};
+use crate::sched_core::{
+    weight_of, FrameTable, R12, REGS,
+};
+#[cfg(feature = "qos_demo")]
+use crate::sched_core::{CLASS_BACKGROUND, CLASS_INTERACTIVE};
+#[cfg(not(feature = "qos_demo"))]
+use crate::sched_core::CLASS_STANDARD;
 
 const PROCS: usize = 2;
 const SPIN_SEED: [u64; PROCS] = [0x0000_1000_0000_0000, 0x0000_2000_0000_0000];
+
+/// Service class per spinner.  `preempt_demo` keeps both at Standard (equal
+/// weight → strict alternation, the original pure-preemption proof).
+/// `qos_demo` gives process 0 Interactive and process 1 Background, so the
+/// class contract shows up as a 16:1 CPU-share split on the serial line.
+#[cfg(feature = "qos_demo")]
+const SPIN_CLASS: [u8; PROCS] = [CLASS_INTERACTIVE, CLASS_BACKGROUND];
+#[cfg(not(feature = "qos_demo"))]
+const SPIN_CLASS: [u8; PROCS] = [CLASS_STANDARD, CLASS_STANDARD];
 
 static mut TABLE: FrameTable = FrameTable::new();
 static mut TICKS: u64 = 0;
@@ -58,8 +73,13 @@ pub extern "C" fn user_timer_dispatch(saved_rsp: u64) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
     let outgoing = table.current;
     let out_r12 = regs[R12];
+    // Snapshot the outgoing slot's class before `tick` may re-key it.
+    let out_class = table.slots[outgoing].class;
+    let out_vruntime = table.slots[outgoing].vruntime;
 
     let (incoming, in_cr3) = table.tick(&regs, cr3);
+    let current = table.current;
+    let slices = [table.slots[0].slices, table.slots[1].slices];
 
     // Copy the incoming process's full frame back onto this stack so the stub
     // restores it verbatim, then move into its address space.
@@ -71,14 +91,35 @@ pub extern "C" fn user_timer_dispatch(saved_rsp: u64) {
 
     let t = unsafe { &mut *core::ptr::addr_of_mut!(TICKS) };
     *t += 1;
-    // Print every switch: two interleaved streams are the evidence.
-    io::raw_str("[preempt] tick=");
-    io::raw_u64(*t);
-    io::raw_str(" from="); io::raw_u64(outgoing as u64);
-    io::raw_str(" to="); io::raw_u64(table.current as u64);
-    io::raw_str(" r12="); io::raw_u64(out_r12);
-    io::raw_str(" cr3="); io::raw_u64(in_cr3);
-    io::raw_byte(b'\n');
+
+    #[cfg(feature = "qos_demo")]
+    {
+        // Weighted share: the incoming process's class plus each process's
+        // cumulative slice count.  Interactive should pull ~16x Background.
+        io::raw_str("[qos] tick=");
+        io::raw_u64(*t);
+        io::raw_str(" from="); io::raw_u64(outgoing as u64);
+        io::raw_str(" cls="); io::raw_u64(out_class as u64);
+        io::raw_str(" w="); io::raw_u64(weight_of(out_class));
+        io::raw_str(" vr="); io::raw_u64(out_vruntime);
+        io::raw_str(" to="); io::raw_u64(current as u64);
+        io::raw_str(" shares=");
+        io::raw_u64(slices[0]); io::raw_byte(b'/'); io::raw_u64(slices[1]);
+        io::raw_str(" r12="); io::raw_u64(out_r12);
+        io::raw_str(" cr3="); io::raw_u64(in_cr3);
+        io::raw_byte(b'\n');
+    }
+    #[cfg(not(feature = "qos_demo"))]
+    {
+        // Original proof: two interleaved streams + alternating CR3s.
+        io::raw_str("[preempt] tick=");
+        io::raw_u64(*t);
+        io::raw_str(" from="); io::raw_u64(outgoing as u64);
+        io::raw_str(" to="); io::raw_u64(current as u64);
+        io::raw_str(" r12="); io::raw_u64(out_r12);
+        io::raw_str(" cr3="); io::raw_u64(in_cr3);
+        io::raw_byte(b'\n');
+    }
 }
 
 /// Build two isolated spaces, seed their ring-3 entry frames, arm the timer,
@@ -112,7 +153,7 @@ pub fn run() -> ! {
     // iretq enters ring 3 with IF=1 and the timer can preempt immediately.
     let table = unsafe { &mut *core::ptr::addr_of_mut!(TABLE) };
     for i in 0..PROCS {
-        let ok = table.install(
+        let ok = table.install_with_class(
             i as u32,
             unsafe { crate::spaces::cr3(i) },
             crate::spaces::USER_VBASE,
@@ -121,12 +162,19 @@ pub fn run() -> ! {
             crate::spaces::USER_STACK_TOP,
             crate::gdt_core::USER_SS,
             SPIN_SEED[i],
+            SPIN_CLASS[i],
         );
         if !ok {
             io::raw_str("[preempt] table install failed\n");
             halt();
         }
     }
+    #[cfg(feature = "qos_demo")]
+    {
+        io::raw_str("[qos] process0=Interactive(w256) process1=Background(w16)\n");
+        io::raw_str("[qos] expecting CPU share ~16:1, vruntime held equal\n");
+    }
+    #[cfg(not(feature = "qos_demo"))]
     io::raw_str("[preempt] 2 processes seeded, entering ring 3\n");
 
     unsafe {

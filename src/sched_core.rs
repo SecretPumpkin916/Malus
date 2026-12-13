@@ -3,11 +3,15 @@
 //!
 //! The arbiter answers *who* runs next.  This module answers *what* it means
 //! to switch: every process owns a full register frame (15 GPRs plus the
-//! five-word `iretq` CPU image) and a CR3.  A timer tick saves the outgoing
-//! process's frame and address space, picks the next runnable process, then
-//! loads that process's frame and CR3.  There is no hardware here — the
-//! assembly stub in `int_asm.rs` performs the same save/load on the real CPU,
-//! and the glue in `preempt.rs` drives this table.  Same source, host tests.
+//! five-word `iretq` CPU image), a CR3, and a service class.  A timer tick
+//! charges the outgoing process's virtual runtime, picks the runnable process
+//! with the smallest vruntime, then loads that process's frame and CR3.  A
+//! high-weight class accumulates vruntime slowly, so it wins the next pick
+//! more often — the class contract made concrete on the real ring-3 path.
+//!
+//! There is no hardware here — the assembly stub in `int_asm.rs` performs the
+//! same save/load on the real CPU, and the glue in `preempt.rs` drives this
+//! table.  Same source, host tests.
 //!
 //! Why a full frame matters: a process's counter lives in a callee-saved
 //! register (`r12`).  If the switch failed to restore it, two processes
@@ -34,18 +38,56 @@ pub const SS: usize = 19;
 
 pub const MAX_PROCS: usize = 8;
 
+/// One scheduler slice, mirroring `arbiter::SLICE`.  Kept local so this file
+/// stays a single self-contained host-testable unit.
+pub const SLICE: u64 = 1024;
+
+/// Service classes, mirroring `contract::Class` discriminants.  The weights
+/// below are the same total map the arbiter derives from that contract.
+pub const CLASS_BACKGROUND: u8 = 0;
+pub const CLASS_UTILITY: u8 = 1;
+pub const CLASS_STANDARD: u8 = 2;
+pub const CLASS_INTERACTIVE: u8 = 3;
+
+/// Arbiter weight for a raw class.  Higher class gets a larger CPU share.
+/// Illegal class falls back to Standard so a malformed value can never gain
+/// privilege through the scheduler.
+pub const fn weight_of(class: u8) -> u64 {
+    match class {
+        CLASS_BACKGROUND => 16,
+        CLASS_UTILITY => 64,
+        CLASS_STANDARD => 128,
+        CLASS_INTERACTIVE => 256,
+        _ => 128,
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
     pub id: u32,
     pub cr3: u64,
     pub regs: [u64; REGS],
     pub active: bool,
+    /// Number of slices this process was picked to run.
     pub slices: u64,
+    /// Raw service class (see CLASS_* constants).
+    pub class: u8,
+    /// Virtual runtime: charged inversely to weight; the pick key.
+    pub vruntime: u64,
 }
 
 impl Slot {
     pub const fn empty() -> Self {
-        Self { id: 0, cr3: 0, regs: [0; REGS], active: false, slices: 0 }
+        Self {
+            id: 0, cr3: 0, regs: [0; REGS], active: false,
+            slices: 0, class: CLASS_STANDARD, vruntime: 0,
+        }
+    }
+
+    /// Charge one consumed slice.  Interactive (weight 256) grows 16x slower
+    /// than Background (weight 16), so it stays eligible for more picks.
+    pub fn charge(&mut self) {
+        self.vruntime += (SLICE * 1024) / weight_of(self.class);
     }
 }
 
@@ -64,10 +106,20 @@ impl FrameTable {
         Self { slots: [Slot::empty(); MAX_PROCS], current: 0, switches: 0, ticks: 0 }
     }
 
-    /// Install a runnable process.  The initial frame describes where it will
-    /// start in ring 3; `r12` is seeded so the demo can tell processes apart.
+    /// Install a runnable process with the default Standard class.
     pub fn install(&mut self, id: u32, cr3: u64, rip: u64, cs: u64,
                    rflags: u64, rsp: u64, ss: u64, seed_r12: u64) -> bool {
+        self.install_with_class(id, cr3, rip, cs, rflags, rsp, ss, seed_r12,
+                                CLASS_STANDARD)
+    }
+
+    /// Install a runnable process with an explicit service class.  The class
+    /// drives vruntime accounting in `tick`; illegal values are refused so a
+    /// bad declaration cannot slip into the scheduler.
+    pub fn install_with_class(&mut self, id: u32, cr3: u64, rip: u64, cs: u64,
+                   rflags: u64, rsp: u64, ss: u64, seed_r12: u64,
+                   class: u8) -> bool {
+        if class > CLASS_INTERACTIVE { return false; }
         if self.active_count() >= MAX_PROCS { return false; }
         if self.slots.iter().any(|s| s.active && s.id == id) { return false; }
         let slot = self.slots.iter_mut().find(|s| !s.active).unwrap();
@@ -78,7 +130,9 @@ impl FrameTable {
         regs[RSP] = rsp;
         regs[SS] = ss;
         regs[R12] = seed_r12;
-        *slot = Slot { id, cr3, regs, active: true, slices: 0 };
+        *slot = Slot {
+            id, cr3, regs, active: true, slices: 0, class, vruntime: 0,
+        };
         true
     }
 
@@ -101,18 +155,22 @@ impl FrameTable {
         s.cr3 = cr3;
     }
 
-    /// Pick the next active slot round-robin.  Returns `None` when fewer than
-    /// two processes are runnable (nothing to switch to).
-    pub fn pick_next(&mut self) -> Option<usize> {
-        let n = self.slots.len();
-        for step in 1..=n {
-            let cand = (self.current + step) % n;
-            if self.slots[cand].active {
-                if cand == self.current { return None; }
-                return Some(cand);
-            }
+    /// Pick the runnable slot with the smallest virtual runtime.  Ties break
+    /// by lower id then lower index — with equal weights this degrades to a
+    /// stable round-robin, preserving the original preemption proof.
+    pub fn pick_next(&self) -> Option<usize> {
+        let mut best: Option<(u64, u32, usize)> = None;
+        for i in 0..self.slots.len() {
+            let s = &self.slots[i];
+            if !s.active { continue; }
+            let key = (s.vruntime, s.id, i);
+            let take = match best {
+                None => true,
+                Some((bv, bid, _)) => key.0 < bv || (key.0 == bv && key.1 < bid),
+            };
+            if take { best = Some(key); }
         }
-        None
+        best.map(|(_, _, i)| i)
     }
 
     /// Load a slot's frame + CR3 to be written back to hardware.
@@ -120,21 +178,26 @@ impl FrameTable {
         (self.slots[idx].regs, self.slots[idx].cr3)
     }
 
-    /// One tick: save outgoing state, advance round-robin, load incoming.
-    /// Returns `(frame, cr3)` to program the CPU with.  With a single runnable
-    /// process it saves and reloads the same slot — no switch is counted.
+    /// One tick: save outgoing state, charge it for the slice it just used,
+    /// pick the lowest-vruntime process, load its frame + CR3.  With one
+    /// process it saves, charges and reloads the same slot — no switch.
     pub fn tick(&mut self, regs: &[u64; REGS], cr3: u64) -> ([u64; REGS], u64) {
         self.ticks += 1;
         self.save_current(regs, cr3);
+        let cur = self.current;
+        self.slots[cur].charge();
+
         let next = match self.pick_next() {
             Some(n) => n,
             None => {
-                self.slots[self.current].slices += 1;
+                self.slots[cur].slices += 1;
                 return (regs.clone(), cr3);
             }
         };
-        self.current = next;
-        self.switches += 1;
+        if next != cur {
+            self.switches += 1;
+            self.current = next;
+        }
         self.slots[next].slices += 1;
         self.load(next)
     }
@@ -157,6 +220,15 @@ mod tests {
     }
 
     #[test]
+    fn weight_table_matches_contract() {
+        assert_eq!(weight_of(CLASS_BACKGROUND), 16);
+        assert_eq!(weight_of(CLASS_UTILITY), 64);
+        assert_eq!(weight_of(CLASS_STANDARD), 128);
+        assert_eq!(weight_of(CLASS_INTERACTIVE), 256);
+        assert_eq!(weight_of(99), 128, "illegal class falls back to Standard");
+    }
+
+    #[test]
     fn install_and_activate() {
         let mut t = FrameTable::new();
         assert!(t.install(1, 0x2000, 0x1000, 0x23, 0x202, 0x7000, 0x1b, 0xAAAA));
@@ -164,6 +236,16 @@ mod tests {
         assert_eq!(t.active_count(), 2);
         assert_eq!(t.slots[0].regs[R12], 0xAAAA);
         assert_eq!(t.slots[1].regs[R12], 0xBBBB);
+        assert_eq!(t.slots[0].class, CLASS_STANDARD, "install defaults to Standard");
+    }
+
+    #[test]
+    fn install_with_class_and_reject_illegal() {
+        let mut t = FrameTable::new();
+        assert!(t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE));
+        assert_eq!(t.slots[0].class, CLASS_INTERACTIVE);
+        assert!(!t.install_with_class(2, 0x3000, 0, 0, 0, 0, 0, 0, 99));
+        assert_eq!(t.active_count(), 1);
     }
 
     #[test]
@@ -196,10 +278,8 @@ mod tests {
         let mut t = FrameTable::new();
         t.install(1, 0x2000, 0, 0, 0, 0, 0, 0x1000);
         t.install(2, 0x3000, 0, 0, 0, 0, 0, 0x2000);
-        // Process 0 runs: its r12 advances to 0x1010.  Tick saves it.
         let (loaded, _) = t.tick(&frame(0x1010), 0x2000);
         assert_eq!(loaded[R12], 0x2000, "process 1 keeps its own seed");
-        // Process 1 runs: r12 advances.  Tick back to process 0.
         let (loaded, _) = t.tick(&frame(0x2010), 0x3000);
         assert_eq!(loaded[R12], 0x1010, "process 0's r12 survived the switch");
     }
@@ -224,7 +304,7 @@ mod tests {
         t.install(3, 0x4000, 0, 0, 0, 0, 0, 0);
         assert!(t.retire(2));
         let (_, cr3) = t.tick(&frame(0), 0x2000);
-        assert_eq!(cr3, 0x4000, "slot 1 retired, round-robin lands on slot 2");
+        assert_eq!(cr3, 0x4000, "slot 1 retired, min-vruntime lands on slot 2");
     }
 
     #[test]
@@ -234,8 +314,39 @@ mod tests {
         t.install(2, 0x3000, 0x1000, 0x23, 0x202, 0x7000, 0x1b, 0);
         let mut f = [0u64; REGS];
         for (i, w) in f.iter_mut().enumerate() { *w = 0x100 + i as u64; }
-        t.tick(&f, 0x2000);          // save into slot 0
-        let (back, _) = t.tick(&frame(0), 0x3000); // switch back to slot 0
+        t.tick(&f, 0x2000);
+        let (back, _) = t.tick(&frame(0), 0x3000);
         assert_eq!(back, f, "all twenty words restored verbatim");
+    }
+
+    #[test]
+    fn weighted_share_is_sixteen_to_one() {
+        // slot 0 = Interactive (weight 256), slot 1 = Background (weight 16).
+        // Interactive accumulates vruntime 16x slower, so over a long run it
+        // must be picked ~16x as often.  This is the class contract expressed
+        // as observable CPU share — the same ratio the QEMU demo prints.
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        t.install_with_class(2, 0x3000, 0, 0, 0, 0, 0, 0, CLASS_BACKGROUND);
+        for _ in 0..1700 {
+            let _ = t.tick(&frame(0), 0);
+        }
+        let hi = t.slots[0].slices;
+        let lo = t.slots[1].slices;
+        assert!(hi > lo * 12 && hi < lo * 20,
+                "Interactive {} vs Background {} slices; expected ~16:1", hi, lo);
+    }
+
+    #[test]
+    fn charge_is_inverse_to_weight() {
+        let mut hi = Slot::empty();
+        hi.class = CLASS_INTERACTIVE;
+        let mut lo = Slot::empty();
+        lo.class = CLASS_BACKGROUND;
+        hi.charge();
+        lo.charge();
+        assert_eq!(hi.vruntime, 4096);   // 1024*1024/256
+        assert_eq!(lo.vruntime, 65536);  // 1024*1024/16
+        assert_eq!(lo.vruntime / hi.vruntime, 16);
     }
 }
