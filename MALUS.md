@@ -1038,7 +1038,30 @@ CFS/`nice(2)` implementation exists.
 
 ---
 
-## XXXI. In One Sentence
+## XXXI. Timeslices within a class (weight-proportional quanta)
+
+v0.16 gave each class a weight and v0.19 let it change at runtime — but scheduling still re-picked on **every** timer tick. With two equal-weight processes that means a context switch on every tick: a 20-word frame save/load plus, on the ring-3 path, a CR3 write that flushes the TLB. That is not scheduling, that is thrashing with extra steps. v0.20 adds real timeslices: the CPU is handed out in quanta, not ticks.
+
+**Design.** `slice_ticks(class) = weight_of(class) / 16`, so Background=1, Utility=4, Standard=8, Interactive=16 ticks — the quantum length is proportional to the weight. `sched_core::tick_slice()` charges the outgoing slot's vruntime as before, then *keeps running the current process while its budget lasts*; only when the budget hits zero (or the slot sleeps/retires) does it `pick_next`. Because a heavy class's longer quantum charges more vruntime, the low-vruntime process that has been waiting wins the next pick — so a full round still delivers CPU in exact weight ratios. `Slot` gains `budget` (ticks left in the quantum) and `run` (consecutive ticks actually executed); on hand-off the incoming `run` is reset and the outgoing one is preserved, making the honoured quantum observable from the serial line. `tick()` is untouched — old demos keep their byte-for-byte behaviour.
+
+**Serial proof** (`mise run slice-test`, two processes: Interactive quantum 16 / Background quantum 1):
+
+```
+[slice] tick=1  from=0 cls=3 quantum_run=1  to=0 switches=0 shares=1/0
+...
+[slice] tick=16 from=0 cls=3 quantum_run=16 to=1 switches=1 shares=16/0   <- full 16-tick quantum, first hand-off
+[slice] tick=17 from=1 cls=0 quantum_run=1  to=0 switches=2 shares=16/1   <- Background's 1-tick quantum
+...
+[slice] tick=9487 from=0 cls=3 quantum_run=16 to=1 switches=1116 shares=8929/558
+```
+
+Over 9487 ticks: **zero faults**, Interactive's `quantum_run` reaches exactly 16 and Background's exactly 1, only **1116 switches** (one every 8.5 ticks — the theoretical 17-tick round / 2 hand-offs, to three digits), and the final share is **8929/558 = 16.0018:1**. The class contract survives chunking; the switch count collapses by ~8.5× versus the per-tick path. `sched_core.rs` grows 4 host tests (quantum map, 8-tick hand-off, switch-count collapse, preserved 16:1 with the 1-tick background quantum asserted inline); full suite 380 green. `qos_demo` (15.98:1) and `preempt_demo` (strict alternation) both re-verified with zero faults — no regression.
+
+**Boundary:** one core, two fixed processes, quanta fixed at install time (re-nicing changes charge weight but not the current quantum mid-flight); no priority inheritance, no SMP, no I/O-driven preemption of a sleeping process. This proves timeslices are *real* on ring 3 — not a tick-counting cosmetic.
+
+---
+
+## XXXII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

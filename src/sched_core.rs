@@ -62,6 +62,16 @@ pub const fn weight_of(class: u8) -> u64 {
     }
 }
 
+/// Number of timer ticks a class may run before it must yield its quantum.
+/// Proportional to weight, so a full round still hands out CPU in exact
+/// weight ratios (Interactive 16 : Background 1) — but the switch decision
+/// happens once per quantum instead of once per tick.  This is the real
+/// reason timeslices exist: each switch saves/loads twenty words and usually
+/// flushes CR3, so switching every single tick is pure overhead.
+pub const fn slice_ticks(class: u8) -> u64 {
+    weight_of(class) / 16
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
     pub id: u32,
@@ -82,6 +92,13 @@ pub struct Slot {
     /// Wait channel (xv6): the pid this process is waiting on.  `wakeup`
     /// only clears processes whose chan matches.
     pub chan: u64,
+    /// Ticks left in this process's quantum (timeslice mode only).  Refilled
+    /// from `slice_ticks(class)` on every pick; zero means the process has
+    /// exhausted its slice and must yield at the next tick.
+    pub budget: u64,
+    /// Consecutive ticks this process has run in the current quantum — the
+    /// observable that proves a timeslice was actually honoured on the wire.
+    pub run: u64,
 }
 
 impl Slot {
@@ -89,7 +106,7 @@ impl Slot {
         Self {
             id: 0, cr3: 0, regs: [0; REGS], active: false,
             slices: 0, class: CLASS_STANDARD, vruntime: 0,
-            sleeping: false, chan: 0,
+            sleeping: false, chan: 0, budget: 0, run: 0,
         }
     }
 
@@ -146,6 +163,7 @@ impl FrameTable {
         *slot = Slot {
             id, cr3, regs, active: true, slices: 0, class, vruntime: 0,
             sleeping: false, chan: 0,
+            budget: slice_ticks(class), run: 0,
         };
         true
     }
@@ -257,6 +275,62 @@ impl FrameTable {
         if next != cur {
             self.switches += 1;
             self.current = next;
+        }
+        self.slots[next].slices += 1;
+        self.load(next)
+    }
+
+    /// One tick in *timeslice* mode.  Unlike `tick`, which re-picks every
+    /// tick (a switch costs a 20-word frame copy plus usually a CR3 flush),
+    /// this lets the current process keep its CPU until its quantum is spent.
+    ///
+    /// The quantum length is `slice_ticks(class)` — proportional to weight —
+    /// so a full round still hands out CPU in exact weight ratios while the
+    /// number of expensive switches drops by roughly the slice length.  The
+    /// vruntime charge is kept: after each quantum the low-vruntime process
+    /// wins, so a heavy class that just used its long slice yields cleanly to
+    /// a light class that has been waiting with a small vruntime.
+    ///
+    /// `run` is the consecutive-tick count of the *outgoing* process on a
+    /// switch: we reset the incoming slot's counter, never the outgoing one,
+    /// so the glue can read `slots[outgoing].run` after the tick and print the
+    /// quantum that was actually honoured.
+    pub fn tick_slice(&mut self, regs: &[u64; REGS], cr3: u64) -> ([u64; REGS], u64) {
+        self.ticks += 1;
+        self.save_current(regs, cr3);
+        let cur = self.current;
+        self.slots[cur].charge();
+        self.slots[cur].run += 1;
+        if self.slots[cur].budget > 0 {
+            self.slots[cur].budget -= 1;
+        }
+
+        // Keep running while the quantum lasts and the slot is still runnable.
+        let keep = self.slots[cur].budget > 0
+            && self.slots[cur].active
+            && !self.slots[cur].sleeping;
+        let next = if keep {
+            cur
+        } else {
+            match self.pick_next() {
+                Some(n) => n,
+                None => {
+                    // Nobody runnable: hold the frame, refresh a fresh quantum.
+                    self.slots[cur].slices += 1;
+                    self.slots[cur].run = 0;
+                    self.slots[cur].budget = slice_ticks(self.slots[cur].class);
+                    return (regs.clone(), cr3);
+                }
+            }
+        };
+
+        if next != cur {
+            self.switches += 1;
+            self.current = next;
+            // The incoming process starts a fresh run; the outgoing keeps its
+            // final count so the caller can observe the slice length.
+            self.slots[next].run = 0;
+            self.slots[next].budget = slice_ticks(self.slots[next].class);
         }
         self.slots[next].slices += 1;
         self.load(next)
@@ -447,6 +521,79 @@ mod tests {
         t.slots[0].charge();
         assert_eq!(t.slots[0].vruntime, 4096 + 65536,
                    "after downgrade the very next charge uses the new weight");
+    }
+
+    #[test]
+    fn slice_ticks_are_proportional_to_weight() {
+        assert_eq!(slice_ticks(CLASS_BACKGROUND), 1);
+        assert_eq!(slice_ticks(CLASS_UTILITY), 4);
+        assert_eq!(slice_ticks(CLASS_STANDARD), 8);
+        assert_eq!(slice_ticks(CLASS_INTERACTIVE), 16);
+        assert_eq!(slice_ticks(99), 8, "illegal class falls back to Standard");
+    }
+
+    #[test]
+    fn timeslice_runs_eight_ticks_before_switch() {
+        // Two Standard processes: quantum = 8 ticks.  The first seven ticks
+        // must NOT switch; the eighth exhausts the budget and hands off.
+        let mut t = FrameTable::new();
+        t.install(1, 0x2000, 0, 0, 0, 0, 0, 0);
+        t.install(2, 0x3000, 0, 0, 0, 0, 0, 0);
+        assert_eq!(t.slots[0].budget, 8, "install seeds the quantum");
+        for i in 0..7 {
+            let (_, cr3) = t.tick_slice(&frame(0), 0x2000);
+            assert_eq!(t.current, 0, "tick {} still inside quantum", i + 1);
+            assert_eq!(cr3, 0x2000);
+            assert_eq!(t.switches, 0);
+        }
+        let (_, cr3) = t.tick_slice(&frame(0), 0x2000);
+        assert_eq!(t.current, 1, "8th tick exhausts budget, hands off");
+        assert_eq!(cr3, 0x3000);
+        assert_eq!(t.switches, 1);
+        assert_eq!(t.slots[0].run, 8, "outgoing ran the full quantum");
+        assert_eq!(t.slots[1].run, 0, "incoming starts a fresh run");
+        assert_eq!(t.slots[1].budget, 8, "incoming refilled");
+    }
+
+    #[test]
+    fn timeslice_slashes_switch_count_vs_per_tick() {
+        // Same workload, two ways: per-tick `tick` switches every tick;
+        // `tick_slice` with 8-tick quanta switches ~8x less.  This is the
+        // entire point of timeslices — a switch copies 20 words and flushes
+        // CR3, so doing it on every tick is pure overhead.
+        let mut per_tick = FrameTable::new();
+        per_tick.install(1, 0x2000, 0, 0, 0, 0, 0, 0);
+        per_tick.install(2, 0x3000, 0, 0, 0, 0, 0, 0);
+        let mut sliced = FrameTable::new();
+        sliced.install(1, 0x2000, 0, 0, 0, 0, 0, 0);
+        sliced.install(2, 0x3000, 0, 0, 0, 0, 0, 0);
+        for _ in 0..1600 {
+            let _ = per_tick.tick(&frame(0), 0);
+            let _ = sliced.tick_slice(&frame(0), 0);
+        }
+        assert_eq!(per_tick.switches, 1600, "per-tick switches every time");
+        assert!(sliced.switches <= 210,
+                "8-tick quantum should switch ~200 times, got {}", sliced.switches);
+        assert!(sliced.switches * 6 < per_tick.switches,
+                "timeslice should cut switches by >= 6x");
+    }
+
+    #[test]
+    fn timeslice_preserves_sixteen_to_one_share() {
+        // Interactive quantum 16, Background quantum 1 — a full round still
+        // yields 16:1 CPU, just delivered in chunks instead of per-tick.
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_INTERACTIVE);
+        t.install_with_class(2, 0x3000, 0, 0, 0, 0, 0, 0, CLASS_BACKGROUND);
+        for _ in 0..1700 {
+            let _ = t.tick_slice(&frame(0), 0);
+        }
+        let hi = t.slots[0].slices;
+        let lo = t.slots[1].slices;
+        assert!(hi > lo * 12 && hi < lo * 20,
+                "Interactive {} vs Background {} slices; expected ~16:1", hi, lo);
+        // Background's quantum is 1 tick, so its consecutive run never exceeds 1.
+        assert_eq!(t.slots[1].run, 1, "Background honours its 1-tick quantum");
     }
 
     #[test]

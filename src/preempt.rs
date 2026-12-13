@@ -26,9 +26,9 @@ use crate::io;
 use crate::sched_core::{
     weight_of, FrameTable, R12, REGS,
 };
-#[cfg(feature = "qos_demo")]
+#[cfg(any(feature = "qos_demo", feature = "slice_demo"))]
 use crate::sched_core::{CLASS_BACKGROUND, CLASS_INTERACTIVE};
-#[cfg(not(feature = "qos_demo"))]
+#[cfg(not(any(feature = "qos_demo", feature = "slice_demo")))]
 use crate::sched_core::CLASS_STANDARD;
 
 const PROCS: usize = 2;
@@ -38,9 +38,9 @@ const SPIN_SEED: [u64; PROCS] = [0x0000_1000_0000_0000, 0x0000_2000_0000_0000];
 /// weight → strict alternation, the original pure-preemption proof).
 /// `qos_demo` gives process 0 Interactive and process 1 Background, so the
 /// class contract shows up as a 16:1 CPU-share split on the serial line.
-#[cfg(feature = "qos_demo")]
+#[cfg(any(feature = "qos_demo", feature = "slice_demo"))]
 const SPIN_CLASS: [u8; PROCS] = [CLASS_INTERACTIVE, CLASS_BACKGROUND];
-#[cfg(not(feature = "qos_demo"))]
+#[cfg(not(any(feature = "qos_demo", feature = "slice_demo")))]
 const SPIN_CLASS: [u8; PROCS] = [CLASS_STANDARD, CLASS_STANDARD];
 
 static mut TABLE: FrameTable = FrameTable::new();
@@ -77,9 +77,21 @@ pub extern "C" fn user_timer_dispatch(saved_rsp: u64) {
     let out_class = table.slots[outgoing].class;
     let out_vruntime = table.slots[outgoing].vruntime;
 
+    // slice_demo runs the timeslice path; every other variant keeps the
+    // original per-tick path byte-for-byte.
+    #[cfg(feature = "slice_demo")]
+    let (incoming, in_cr3) = table.tick_slice(&regs, cr3);
+    #[cfg(not(feature = "slice_demo"))]
     let (incoming, in_cr3) = table.tick(&regs, cr3);
+
     let current = table.current;
     let slices = [table.slots[0].slices, table.slots[1].slices];
+    // Quantum actually consumed by the outgoing process.  tick_slice keeps
+    // the outgoing `run` intact on hand-off, so this reads the finished slice.
+    #[cfg(feature = "slice_demo")]
+    let out_run = table.slots[outgoing].run;
+    #[cfg(feature = "slice_demo")]
+    let switches = table.switches;
 
     // Copy the incoming process's full frame back onto this stack so the stub
     // restores it verbatim, then move into its address space.
@@ -92,7 +104,24 @@ pub extern "C" fn user_timer_dispatch(saved_rsp: u64) {
     let t = unsafe { &mut *core::ptr::addr_of_mut!(TICKS) };
     *t += 1;
 
-    #[cfg(feature = "qos_demo")]
+    #[cfg(feature = "slice_demo")]
+    {
+        // Timeslice proof: the outgoing process ran `run` consecutive ticks
+        // (16 for Interactive, 1 for Background), switches stay far below
+        // ticks, yet cumulative shares still converge to ~16:1.
+        io::raw_str("[slice] tick=");
+        io::raw_u64(*t);
+        io::raw_str(" from="); io::raw_u64(outgoing as u64);
+        io::raw_str(" cls="); io::raw_u64(out_class as u64);
+        io::raw_str(" quantum_run="); io::raw_u64(out_run);
+        io::raw_str(" to="); io::raw_u64(current as u64);
+        io::raw_str(" switches="); io::raw_u64(switches);
+        io::raw_str(" shares=");
+        io::raw_u64(slices[0]); io::raw_byte(b'/'); io::raw_u64(slices[1]);
+        io::raw_str(" cr3="); io::raw_u64(in_cr3);
+        io::raw_byte(b'\n');
+    }
+    #[cfg(all(feature = "qos_demo", not(feature = "slice_demo")))]
     {
         // Weighted share: the incoming process's class plus each process's
         // cumulative slice count.  Interactive should pull ~16x Background.
@@ -109,7 +138,7 @@ pub extern "C" fn user_timer_dispatch(saved_rsp: u64) {
         io::raw_str(" cr3="); io::raw_u64(in_cr3);
         io::raw_byte(b'\n');
     }
-    #[cfg(not(feature = "qos_demo"))]
+    #[cfg(not(any(feature = "qos_demo", feature = "slice_demo")))]
     {
         // Original proof: two interleaved streams + alternating CR3s.
         io::raw_str("[preempt] tick=");
@@ -169,12 +198,17 @@ pub fn run() -> ! {
             halt();
         }
     }
-    #[cfg(feature = "qos_demo")]
+    #[cfg(feature = "slice_demo")]
+    {
+        io::raw_str("[slice] process0=Interactive(quantum=16) process1=Background(quantum=1)\n");
+        io::raw_str("[slice] expect: quantum_run 16/1, switches << ticks, share ~16:1\n");
+    }
+    #[cfg(all(feature = "qos_demo", not(feature = "slice_demo")))]
     {
         io::raw_str("[qos] process0=Interactive(w256) process1=Background(w16)\n");
         io::raw_str("[qos] expecting CPU share ~16:1, vruntime held equal\n");
     }
-    #[cfg(not(feature = "qos_demo"))]
+    #[cfg(not(any(feature = "qos_demo", feature = "slice_demo")))]
     io::raw_str("[preempt] 2 processes seeded, entering ring 3\n");
 
     unsafe {

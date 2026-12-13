@@ -116,7 +116,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=target-slice --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -126,7 +126,7 @@ cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
 
 [tasks.clean]
 description = "Remove build output"
-run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
+run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice target-slice && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
 
 [tasks.all]
 description = "Check, test and boot"
@@ -265,5 +265,14 @@ run = """
 CARGO_TARGET_DIR=target-nice cargo build --features nice_demo
 timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot \
   -kernel target-nice/x86_64-malus/debug/malus \
+  -serial stdio || true
+"""
+
+[tasks.slice-test]
+description = "Prove timeslices: quantum 16/1 ticks, switches << ticks, share still ~16:1"
+run = """
+CARGO_TARGET_DIR=target-slice cargo build --features slice_demo
+timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -kernel target-slice/x86_64-malus/debug/malus \
   -serial stdio || true
 """
