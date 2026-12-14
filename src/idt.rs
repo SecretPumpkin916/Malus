@@ -44,7 +44,7 @@ impl Gate {
     /// 0xEE = present, interrupt gate, DPL 3 — callable from ring 3 via
     /// `int $0x80`.  Same gate as `new` but with DPL raised so CPL 3 is
     /// allowed to trigger it (a DPL 0 gate would raise #GP from user mode).
-    #[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo"))]
+    #[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
     fn user(offset: u64) -> Self {
         Self { ist_flags: 0xEE00, ..Self::new(offset) }
     }
@@ -63,7 +63,7 @@ struct Pointer {
 unsafe extern "C" {
     fn timer_entry();
     fn fault_entry();
-    #[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo"))]
+    #[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
     fn user_timer_entry();
     #[cfg(any(feature = "pf_demo", feature = "user_pf_demo", feature = "cow_demo", feature = "fork_demo"))]
     fn pf_entry();
@@ -73,14 +73,14 @@ unsafe extern "C" {
 /// `timer_entry` restores with `ret` (correct for ring-0 actors, whose frame
 /// has no SS/RSP); a timer taken from CPL 3 must return via `iretq`, which
 /// `user_timer_entry` does.  Called after `init()` by the preempt demo.
-#[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo"))]
+#[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
 pub unsafe fn install_user_timer() {
     IDT[TIMER_VECTOR as usize] = Gate::new(user_timer_entry as usize as u64);
 }
 
 /// Install the ring-3 voluntary-exit gate at vector 0x80 with DPL 3, so a
 /// user process may `int $0x80` to hand itself to the kernel reaper.
-#[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo"))]
+#[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
 pub unsafe fn install_exit_gate() {
     extern "C" { fn user_exit_entry(); }
     IDT[0x80] = Gate::user(user_exit_entry as usize as u64);

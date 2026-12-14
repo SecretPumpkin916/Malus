@@ -80,8 +80,14 @@ pub struct Slot {
     pub active: bool,
     /// Number of slices this process was picked to run.
     pub slices: u64,
-    /// Raw service class (see CLASS_* constants).
+    /// Raw declared service class (see CLASS_* constants).  Only ever moves
+    /// down, via `set_class`'s P0 one-way rule.
     pub class: u8,
+    /// Effective class used for weight/charge: normally equals `class`, but
+    /// priority inheritance may raise it temporarily while this process owns
+    /// a lock that a more urgent process waits on.  The kernel sets this; a
+    /// user cannot (there is no syscall to raise your own effective class).
+    pub effective: u8,
     /// Virtual runtime: charged inversely to weight; the pick key.
     pub vruntime: u64,
     /// SLEEPING (xv6): frame and slot are preserved, but the process is not
@@ -105,15 +111,16 @@ impl Slot {
     pub const fn empty() -> Self {
         Self {
             id: 0, cr3: 0, regs: [0; REGS], active: false,
-            slices: 0, class: CLASS_STANDARD, vruntime: 0,
+            slices: 0, class: CLASS_STANDARD, effective: CLASS_STANDARD, vruntime: 0,
             sleeping: false, chan: 0, budget: 0, run: 0,
         }
     }
 
-    /// Charge one consumed slice.  Interactive (weight 256) grows 16x slower
-    /// than Background (weight 16), so it stays eligible for more picks.
+    /// Charge one consumed slice.  The *effective* class decides the weight:
+    /// normally equals `class`, but priority inheritance may lift it while
+    /// this process holds a lock that a more urgent waiter needs.
     pub fn charge(&mut self) {
-        self.vruntime += (SLICE * 1024) / weight_of(self.class);
+        self.vruntime += (SLICE * 1024) / weight_of(self.effective);
     }
 }
 
@@ -161,7 +168,7 @@ impl FrameTable {
         regs[SS] = ss;
         regs[R12] = seed_r12;
         *slot = Slot {
-            id, cr3, regs, active: true, slices: 0, class, vruntime: 0,
+            id, cr3, regs, active: true, slices: 0, class, effective: class, vruntime: 0,
             sleeping: false, chan: 0,
             budget: slice_ticks(class), run: 0,
         };
@@ -178,10 +185,28 @@ impl FrameTable {
         if target > CLASS_INTERACTIVE { self.refused += 1; return false; }
         match self.slots.iter_mut().find(|s| s.active && s.id == id) {
             Some(s) => {
-                if target <= s.class { s.class = target; true }
-                else { self.refused += 1; false }
+                if target <= s.class {
+                    let was_unboosted = s.effective == s.class;
+                    s.class = target;
+                    // If not currently boosted, the effective class tracks the
+                    // declared one.  A borrowed (boosted) class is left intact
+                    // — inheritance is the kernel's business, not the user's.
+                    if was_unboosted { s.effective = target; }
+                    true
+                } else { self.refused += 1; false }
             }
             None => { self.refused += 1; false }
+        }
+    }
+
+    /// Set a process's *effective* class from priority inheritance.  Kernel-
+    /// only: unlike `set_class`, this may raise the value above `class`,
+    /// because the kernel is lending a waiter's urgency to a lock owner.
+    /// `floor` is the owner's declared class — passing a lower class simply
+    /// drops the borrow (the effective class never sinks below declared).
+    pub fn set_effective(&mut self, id: u32, value: u8) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.active && s.id == id) {
+            s.effective = if value < s.class { s.class } else { value };
         }
     }
 
@@ -318,7 +343,7 @@ impl FrameTable {
                     // Nobody runnable: hold the frame, refresh a fresh quantum.
                     self.slots[cur].slices += 1;
                     self.slots[cur].run = 0;
-                    self.slots[cur].budget = slice_ticks(self.slots[cur].class);
+                    self.slots[cur].budget = slice_ticks(self.slots[cur].effective);
                     return (regs.clone(), cr3);
                 }
             }
@@ -330,7 +355,13 @@ impl FrameTable {
             // The incoming process starts a fresh run; the outgoing keeps its
             // final count so the caller can observe the slice length.
             self.slots[next].run = 0;
-            self.slots[next].budget = slice_ticks(self.slots[next].class);
+            self.slots[next].budget = slice_ticks(self.slots[next].effective);
+        } else if !keep {
+            // The quantum expired but this is still the only runnable process:
+            // re-picking self must refresh the budget, else it would stay at
+            // zero and re-decide every tick forever (the very thrash we fixed).
+            self.slots[next].run = 0;
+            self.slots[next].budget = slice_ticks(self.slots[next].effective);
         }
         self.slots[next].slices += 1;
         self.load(next)
@@ -475,8 +506,10 @@ mod tests {
     fn charge_is_inverse_to_weight() {
         let mut hi = Slot::empty();
         hi.class = CLASS_INTERACTIVE;
+        hi.effective = CLASS_INTERACTIVE;
         let mut lo = Slot::empty();
         lo.class = CLASS_BACKGROUND;
+        lo.effective = CLASS_BACKGROUND;
         hi.charge();
         lo.charge();
         assert_eq!(hi.vruntime, 4096);   // 1024*1024/256
@@ -594,6 +627,55 @@ mod tests {
                 "Interactive {} vs Background {} slices; expected ~16:1", hi, lo);
         // Background's quantum is 1 tick, so its consecutive run never exceeds 1.
         assert_eq!(t.slots[1].run, 1, "Background honours its 1-tick quantum");
+    }
+
+    #[test]
+    fn effective_class_starts_at_declared() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_BACKGROUND);
+        assert_eq!(t.slots[0].class, CLASS_BACKGROUND);
+        assert_eq!(t.slots[0].effective, CLASS_BACKGROUND, "no borrow at install");
+    }
+
+    #[test]
+    fn boost_raises_effective_not_declared_and_charges_faster() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_BACKGROUND);
+        t.slots[0].charge();
+        assert_eq!(t.slots[0].vruntime, 65536, "Background charge before boost");
+        // An Interactive waiter arrives: the kernel lends its class.
+        t.set_effective(1, CLASS_INTERACTIVE);
+        assert_eq!(t.slots[0].class, CLASS_BACKGROUND, "declared never moves (P0)");
+        assert_eq!(t.slots[0].effective, CLASS_INTERACTIVE, "effective borrowed");
+        t.slots[0].charge();
+        assert_eq!(t.slots[0].vruntime, 65536 + 4096, "next charge uses borrowed weight");
+        // Unlock: the borrow is returned.
+        t.set_effective(1, CLASS_BACKGROUND);
+        assert_eq!(t.slots[0].effective, CLASS_BACKGROUND);
+    }
+
+    #[test]
+    fn set_effective_never_sinks_below_declared() {
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_UTILITY);
+        t.set_effective(1, CLASS_BACKGROUND); // bogus low borrow
+        assert_eq!(t.slots[0].effective, CLASS_UTILITY, "floored at declared");
+    }
+
+    #[test]
+    fn boosted_owner_gets_longer_timeslice() {
+        // A Background owner normally gets a 1-tick quantum.  While boosted
+        // to Interactive it gets 16 — it can finish the critical section and
+        // unlock quickly, which is the whole point of inheritance.
+        let mut t = FrameTable::new();
+        t.install_with_class(1, 0x2000, 0, 0, 0, 0, 0, 0, CLASS_BACKGROUND);
+        assert_eq!(t.slots[0].budget, 1, "Background quantum before boost");
+        // Boost, then exhaust the 1-tick quantum: the sole process is re-picked
+        // and its budget must refill from the borrowed class, not the declared.
+        t.set_effective(1, CLASS_INTERACTIVE);
+        let (_, _) = t.tick_slice(&frame(0), 0x2000);
+        assert_eq!(t.slots[0].budget, 16, "boosted owner refills 16-tick quantum");
+        assert_eq!(t.slots[0].class, CLASS_BACKGROUND, "declared unchanged");
     }
 
     #[test]

@@ -765,6 +765,77 @@ user_nice_b:
     .size user_nice_b, .-user_nice_b
     .global user_nice_b_end
 user_nice_b_end:
+
+    /* ---- pi demo: Low, the Background lock owner ----
+     * Acquires the mutex (OP_LOCK=14), reports 6 rounds of its critical
+     * section via OP_IDENTITY (=2) with r12 in rdi, then OP_UNLOCK (=15).
+     * While High waits, the kernel borrows Interactive for this process, so
+     * the critical section drains at high priority.  r15 guards one-shot. */
+    .align 16
+    .global user_pi_low
+    .type user_pi_low, @function
+user_pi_low:
+    movq $14, %rax          /* OP_LOCK */
+    int $0x80
+    movq $6, %r14
+40: incq %r12
+    movq %r12, %rdi
+    movq $2, %rax           /* OP_IDENTITY: report progress + effective class */
+    int $0x80
+    movq $20000, %r13
+41: decq %r13
+    jnz 41b
+    decq %r14
+    jnz 40b
+    movq $15, %rax          /* OP_UNLOCK: return the borrowed class */
+    int $0x80
+42: incq %r12
+    movq $20000, %r13
+43: decq %r13
+    jnz 43b
+    jmp 42b
+    .size user_pi_low, .-user_pi_low
+    .global user_pi_low_end
+user_pi_low_end:
+
+    /* ---- pi demo: High, the Interactive contender ----
+     * Spins 3 rounds so Low grabs the lock first, then OP_LOCK.  The trap
+     * puts it SLEEPING; on wake it iretqs back here, re-issues OP_LOCK (now
+     * the lock was handed to it), spins 4 rounds in the critical section,
+     * unlocks, then spins forever.  r15 guards the one-shot acquisition. */
+    .align 16
+    .global user_pi_high
+    .type user_pi_high, @function
+user_pi_high:
+    movq $3, %r14
+44: incq %r12
+    movq $20000, %r13
+45: decq %r13
+    jnz 45b
+    decq %r14
+    jnz 44b
+    cmpq $0, %r15
+    jnz 49f
+    movq $1, %r15
+    movq $14, %rax          /* OP_LOCK -> blocks, sleep, wake, re-lock */
+    int $0x80
+    movq $4, %r14
+46: incq %r12
+    movq $20000, %r13
+47: decq %r13
+    jnz 47b
+    decq %r14
+    jnz 46b
+    movq $15, %rax          /* OP_UNLOCK */
+    int $0x80
+49: incq %r12
+    movq $20000, %r13
+48: decq %r13
+    jnz 48b
+    jmp 49b
+    .size user_pi_high, .-user_pi_high
+    .global user_pi_high_end
+user_pi_high_end:
 "#,
     options(att_syntax),
 );

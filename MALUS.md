@@ -1061,7 +1061,38 @@ Over 9487 ticks: **zero faults**, Interactive's `quantum_run` reaches exactly 16
 
 ---
 
-## XXXII. In One Sentence
+## XXXII. Priority inheritance (borrowed class, one-way declared)
+
+v0.19 made class mutable but strictly one-way (P0: downgrade only), and v0.20 gave classes proportional timeslices.  Both assume a process's urgency is its own to spend.  It is not: when a low-priority process holds a mutex that a high-priority process needs, the waiter inherits the *problem* — it blocks while the owner crawls along on its tiny Background quantum.  That is priority inversion, and it is the last missing piece of the QoS family.  v0.21 adds the classic **priority inheritance protocol** (PIP).
+
+**Design.** `pi_core.rs` holds a mutex with a bounded, priority-ordered wait queue.  When a waiter blocks, the owner's **effective** class becomes `max(owner declared, highest waiting class)` — it borrows the waiter's urgency so it can drain the critical section at high priority.  Three invariants make this safe:
+
+- the **declared** class never moves up (P0 intact) — only `effective` is borrowed, and a user has no syscall to raise it;
+- on unlock the borrow is **returned** (`restorations` counts it) and the lock is handed to the highest-class waiter;
+- `sched_core::Slot` charges vruntime and refills timeslices from `effective`, so the borrow changes real CPU share and quantum length, not a cosmetic field.  `set_effective()` is kernel-only; `set_class()` stays one-way.
+
+The ring-3 demo is the inversion itself: Low (Background, quantum 1) takes the lock first, then High (Interactive, quantum 16) contends.  The 0x80 trap sleeps High and borrows Interactive for Low; the timer shows Low's quantum jump 1→16 and its `effective=3` through the critical section; unlock returns the class and wakes High as the new owner.  The PIT is armed on Low's first `OP_LOCK` — starting it at ring-3 entry let High win the first tick and grab the lock, erasing the inversion (a bug caught and fixed during verification).
+
+**Serial proof** (`mise run pi-test`, 0 faults):
+
+```
+[pi] LOCK pid=1 Acquired owner=1                      <- Low takes the lock first
+[pi] timer armed after owner took the lock
+[pi] LOCK pid=2 Blocked on owner=1 -> owner effective borrowed=3   <- inversion + borrow
+[pi] LOW critical-section r12=...417 effective=3      <- owner runs at Interactive
+...  (all 6 critical-section rounds report effective=3)
+[pi] UNLOCK pid=1 effective returned=0 woke=2 boosts=1 restorations=1  <- borrow returned, High promoted
+```
+
+At the boost tick the trace reads `declared=0/3 effective=3/3 q=16/16` — Low's declared class stays Background while its effective class and quantum are those of Interactive.  `boosts=1 restorations=1`: the borrowed priority was returned exactly once, no leak.  `pi_core.rs` adds 9 host tests (acquire, recursive, block, borrow, return+handoff, highest-waiter wins, non-owner refusal, one-way declare, full queue); `sched_core.rs` adds 4 (effective init, boost changes charge without touching declared, floor, boosted quantum refill).  Full suite **401 green**.  `slice_demo` (16:1), `qos_demo` (15.99:1), `nice_demo` (refused=1) and `preempt_demo` (alternation) all re-verified with zero faults.
+
+While fixing the boosted-quantum test, a latent v0.20 bug surfaced: when a quantum expired but the process was the only runnable one, `tick_slice` re-picked itself without refilling the budget — a 0-budget process re-decided every tick, the very thrash timeslices were meant to remove.  Fixed by refreshing the budget on the `next == cur` expiry path.
+
+**Boundary:** one lock, two processes on two CR3s, one-level inheritance (no nested-lock chains or transitive boosts), no priority ceiling/protocol ceiling, no SMP.  This proves a borrowed class changes *real* scheduling on ring 3 — not that a complete RTOS priority-protocol suite exists.
+
+---
+
+## XXXIII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

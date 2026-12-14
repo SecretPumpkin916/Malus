@@ -23,6 +23,8 @@ pub const OP_EXEC: u64 = 10;     /* replace image: path in RDI             */
 pub const OP_WAIT: u64 = 11;     /* reap a child, return exit code          */
 pub const OP_YIELD: u64 = 12;    /* voluntary scheduling point              */
 pub const OP_NICE: u64 = 13;     /* narrow own class (P0: downgrade only)    */
+pub const OP_LOCK: u64 = 14;     /* acquire mutex; sleep if held by another  */
+pub const OP_UNLOCK: u64 = 15;   /* release mutex; hand off + return borrow   */
 
 pub const DENIED: u64 = u64::MAX;
 pub const FD_STDOUT: u64 = 1;
