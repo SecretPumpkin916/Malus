@@ -99,6 +99,10 @@ rustc --test --edition 2021 src/pi_core.rs -o /tmp/malus-pi-test
 /tmp/malus-pi-test --test-threads=1
 rustc --test --edition 2021 src/pic_core.rs -o /tmp/malus-pic-test
 /tmp/malus-pic-test --test-threads=1
+rustc --test --edition 2021 src/fusion_core.rs -o /tmp/malus-fusion-test
+/tmp/malus-fusion-test --test-threads=1
+rustc --test --edition 2021 src/smp_core.rs -o /tmp/malus-smp-test
+/tmp/malus-smp-test --test-threads=1
 rustc --test --edition 2021 src/lifecycle_core.rs -o /tmp/malus-life-test
 /tmp/malus-life-test --test-threads=1
 rustc --test --edition 2021 src/wait_core.rs -o /tmp/malus-wait-test
@@ -120,7 +124,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=target-slice --exclude-dir=target-pi --exclude-dir=target-pic --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=target-slice --exclude-dir=target-pi --exclude-dir=target-pic --exclude-dir=target-hybrid --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -130,7 +134,7 @@ cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
 
 [tasks.clean]
 description = "Remove build output"
-run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice target-slice target-pi target-pic && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
+run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice target-slice target-pi target-pic target-hybrid && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
 
 [tasks.all]
 description = "Check, test and boot"
@@ -297,4 +301,15 @@ CARGO_TARGET_DIR=target-pic cargo build --features pic_demo
 timeout 12 qemu-system-x86_64 -m 128M -display none -no-reboot \
   -kernel target-pic/x86_64-malus/debug/malus \
   -serial stdio || true
+"""
+
+[tasks.hybrid-test]
+description = "Prove hybrid kernel: fused manifest (seL4/Zephyr/Redox/Malus dedup+prune) + SMP topology with real LAPIC ID"
+run = """
+CARGO_TARGET_DIR=target-hybrid cargo build --features hybrid_demo
+rm -f /tmp/malus-hybrid.txt
+timeout 12 qemu-system-x86_64 -m 128M -smp 4 -display none -no-reboot \
+  -serial file:/tmp/malus-hybrid.txt \
+  -kernel target-hybrid/x86_64-malus/debug/malus >/dev/null 2>&1 || true
+cat /tmp/malus-hybrid.txt
 """

@@ -1116,7 +1116,42 @@ a fixed point over a finite hold/wait graph.  `pic_core.rs` (10 host tests) impl
 
 ---
 
-## XXXIV. In One Sentence
+## XXXIV. The hybrid kernel — fusing personalities, and the SMP foundation
+
+Up to XXXIII Malus was a single-core monolith with a microkernel discipline: one kernel, one design, refined mechanism by mechanism.  This chapter changes the *shape* of the project.  The goal is no longer to be a better monolith or a smaller microkernel, but to become an independent hybrid kernel that can absorb several kernel *personalities* and converge them into one image — adopting seL4's capability/IPC discipline, Zephyr's deterministic threads, Redox's userspace schemes, and Malus's own contract/QoS, while obeying a single rule set throughout.
+
+Three operations, taken literally from the design brief:
+
+1. **shared parts removed** — two personalities claiming the same subsystem slot are merged to one winner (`dedup`);
+2. **distinct parts kept** — the union of every enabled personality's slots survives;
+3. **surplus code pruned** — a slot no enabled personality requested is never emitted.
+
+And the constraint that makes it *Malus* rather than a committee compromise: every contribution carries a service class using the same four discriminants as `contract::Class`.  Fusion may only keep a class that was actually contributed — it never invents a higher one — and ties resolve toward Malus, so the fused image converges toward Malus.  Out-of-range classes are rejected and counted, never clamped.  This is the same "illegal states unrepresentable" discipline as the five contracts, applied to kernel composition.
+
+`fusion_core.rs` (13 host tests) makes this executable: `FusionTable::fuse(mask)` walks the enabled personalities' contribution tables, merges per slot by `(class, malus-first rank)`, and emits a `FusionManifest` with observable `contributed / deduped / pruned / contract_rejects` counters.  Tests prove dedup does not lose distinct slots, higher declared class beats Malus on a tie-break class, class is never invented, the empty mask prunes everything and is not bootable, and BSP-only subsystems stay visible via `smp_clean()` instead of being hidden.
+
+The other half of the new direction is **multicore**.  `smp_core.rs` (19 host tests) is the pure logic of bringing application processors up from a PVH boot: LAPIC-id-to-slot topology with exactly one BSP, an `Absent -> Init -> Sipi -> Running -> Halted` state machine where illegal transitions are rejected and counted (a double SIPI or resurrected CPU cannot pass), per-CPU stacks and GDT/TSS slots, directed/broadcast IPI with an exact target mask, and per-CPU runqueues so a scheduling decision on one CPU cannot steal another's task.  Two genuine bugs surfaced while writing the tests: `install_bsp` took a stack *top* while `discover_ap` took a stack *base* (one convention now), and broadcast filtering excluded the BSP's state so an AP-to-BSP poke was silently dropped.
+
+`hybrid_demo` ties both halves together on real hardware.  Serial evidence with `qemu -smp 4` (0 faults):
+
+```
+[hybrid] contributed=24 deduped=15 pruned=0 rejects=0
+[hybrid] slot=scheduler owner=malus ...  slot=ipc owner=sel4 ...  slot=power owner=zephyr ...  slot=storage owner=redox ...
+[hybrid] bootable=yes peak_cls=3 smp_clean=no(bsp-only slots)
+[smp] LAPIC id=0 version=327700 (real MMIO read from BSP)
+[smp] cpus=4 bsp=0; bring_up cpu=1/2/3 steps=2 state=running; illegal=0
+[smp] runq cpu=0..3 isolated; ipi reschedule bsp->cpu1 mask=2
+```
+
+Note the manifest is not a fixed table: seL4 wins `ipc` (Interactive over Malus's Standard), Redox wins `storage` (Standard over Malus's Utility), Zephyr wins `power` (Interactive over Malus's Utility), while Malus keeps scheduler/memory/security/time by class or tie-break.  That is fusion doing real work — not Malus wearing four labels.
+
+Engineering: `justfile` is added as the ergonomic front door over `mise`, which remains the single source of truth for the toolchain and every task body (`just test` delegates to `mise run test`); the two managers cannot drift.  443 host tests green, `mise check` PASS, five prior demos re-verified.
+
+**Boundary, stated plainly:** PVH hands only the BSP to long mode.  The APs in this demo are physically present under `-smp 4` and their LAPIC IDs are read from real MMIO, but the INIT/SIPI/RUNNING transitions and runqueues are modelled in `smp_core`, not yet driven by a real AP trampoline with per-CPU GDT/TSS.  No ring-3 code is claimed running on an AP.  The real trampoline, capability-based IPC endpoints, and porting the personalities' actual code (not just their declared capabilities) remain the next steps.  This chapter proves the *composition rules* and the *SMP state model* — not that a second core is executing Malus instructions yet.
+
+---
+
+## XXXV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 
