@@ -95,6 +95,24 @@ mise run hybrid-test  # Fuse 4 kernel personalities + probe SMP topology
 
 **ELF, syscalls & ISO**: `elf_demo` loads a real ELF64 image into ring 3; the user program opens a file, reads it, writes it to stdout and exits through the syscall ABI. `malus.iso` is a bootable El Torito image built without GRUB or external ISO tools — a 512-byte stage-1 bootloader reads a pre-linked kernel via CHS, enters unreal mode, and jumps to 32-bit entry. `mise run build-iso` / `run-iso` build and boot it. QEMU from the ISO ran 9712 ticks / 1621 switches with zero faults.
 
+**Real C toolchain (`c-demo`)**: `mise run c-demo` proves the "port software
+over" path with programs compiled by **clang**, not hand-assembled bytes.
+`programs/c/malus.h` is the C side of the syscall ABI; `hello.c` and `sysinfo.c`
+are freestanding C programs. `tools/boot/link_elf.py` is a pure-Python ELF64
+linker (no binutils, no lld on this host) that resolves R_X86_64_32 relocations
+and emits a static `ET_EXEC` at `0x4000_0000`. The kernel loads that image
+through the normal `elf_exec` path and enters it in ring 3. Serial evidence:
+`[user] write: HELLO FROM C`, and from sysinfo `identity=0x1000`,
+`uptime=0x261256` across 7 syscalls. `mise run build-c` compiles + links both
+programs; `mise run c-test` runs 21 host checks on the linker. Along the way a
+real address-space bug was found and fixed: the exec path's user stack lived at
+a different virtual address than `enter_user_at()` assumed, so any C program
+with a stack prologue faulted — the old hand-assembled demo never used a stack
+and masked it. `enter_user_at_with_stack()` now lets the caller supply the
+mapped stack. This is the first toolchain that can turn C source into a
+runnable ring-3 program; it is still one page, no libc beyond raw syscalls,
+no writable data segment, no dynamic linking.
+
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 
 **Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through a new `OP_GETC` syscall and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. The boot filesystem ships `/config`, `/README` and `/version`. This is the first workload that looks like a small operating system rather than a self-test.

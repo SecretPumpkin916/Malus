@@ -67,6 +67,14 @@ cow:
 virtio:
     mise run virtio-test
 
+# Build and run a real clang-built C program in ring 3.
+c-build:
+    mise run build-c
+c-test:
+    mise run c-test
+c-demo:
+    mise run c-demo
+
 # Clean every build tree and temp transcript.
 clean:
     mise run clean

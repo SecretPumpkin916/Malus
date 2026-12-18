@@ -254,6 +254,13 @@ pub unsafe fn enter_user() -> ! {
 /// exec path, whose entry comes from the ELF header rather than the fixed
 /// user-code base.
 pub unsafe fn enter_user_at(entry: u64) -> ! {
+    enter_user_at_with_stack(entry, paging::user_stack_top())
+}
+
+/// Enter ring 3 at `entry` with an explicit user stack.  The ELF exec path
+/// maps its own stack frame into the space, so the caller must supply the
+/// matching virtual address; `enter_user_at` uses the legacy fixed stack.
+pub unsafe fn enter_user_at_with_stack(entry: u64, stack_top: u64) -> ! {
     extern "C" {
         fn user_jump(frame: *const UserFrame) -> !;
     }
@@ -265,7 +272,7 @@ pub unsafe fn enter_user_at(entry: u64) -> ! {
     let frame = UserFrame::new(
         entry,
         USER_CS & !3, // GDT index 4, user code; +RPL3 -> 0x23
-        paging::user_stack_top(),
+        stack_top,
         USER_SS & !3, // GDT index 3, user data; +RPL3 -> 0x1b
     );
     ENTERED.store(true, core::sync::atomic::Ordering::Relaxed);

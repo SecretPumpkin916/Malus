@@ -1151,7 +1151,82 @@ Engineering: `justfile` is added as the ergonomic front door over `mise`, which 
 
 ---
 
-## XXXV. In One Sentence
+## XXXV. A real C toolchain — porting software, not hand-assembling demos
+
+Everything before this section ran user code that was either a Rust blob
+compiled into the kernel or a byte array assembled by a Python script. That
+proves the privilege boundary. It does not prove you can **port software**:
+there was no C compiler path, no libc, no way to turn a `.c` file into a
+ring-3 program.
+
+This section closes that gap with a real, if minimal, toolchain:
+
+- `programs/c/malus.h` is the C declaration of the syscall ABI in
+  `src/syscalls.rs`: `RAX` = opcode, `RDI/RSI/RDX` = args, `RAX` = return,
+  `syscall` instruction, `DENIED = u64::MAX`. It exposes inline wrappers for
+  `write`, `puts`, `uptime`, `identity`, `exit` and friends. It is freestanding:
+  no std, no crt, no startup.
+- `programs/c/hello.c` and `sysinfo.c` are genuine C programs. `hello` writes a
+  string and exits; `sysinfo` calls `identity` and `uptime`, formats the
+  64-bit values as hex with a stack buffer, and writes five separate messages.
+- `tools/boot/link_elf.py` is a pure-Python ELF64 linker. This host has Apple
+  clang (which emits real ELF64 x86-64 objects under
+  `-target x86_64-unknown-none`) but no `ld`/`lld`/binutils. The linker parses
+  section headers, symbol and relocation tables, collects `.text` and
+  `.rodata.*`, resolves `R_X86_64_32`/`R_X86_64_32S`, and emits a static
+  `ET_EXEC` with one `PT_LOAD` at `0x4000_0000`. Unsupported features (PIC,
+  PLT/GOT, writable data, weak/common symbols) are rejected, not silently
+  mis-linked. `tools/boot/test_link_elf.py` runs 21 host checks on the output.
+- `src/c_demo.rs` loads the linked ELF through the existing `elf_exec` path and
+  enters it in ring 3. `mise run build-c` / `c-test` / `c-demo` drive the whole
+  chain; `c-demo` greps the serial line for the C program's output so a silent
+  crash cannot pass as success.
+
+QEMU evidence (`mise run c-demo`):
+
+```
+[c] clang-built ELF: 166 bytes
+[exec] entry=1073741824 pages=1 bytes=46
+[syscall] n=1 op=1 rdi=1 rsi=1073741856 rdx=13
+[user] write: HELLO FROM C
+[syscall] n=2 op=0 rdi=0
+[user] ring-3 program exited; syscalls=1 entered=1
+```
+
+`sysinfo` (889-byte ELF, 33 relocations resolved) adds:
+
+```
+[user] write: SYSINFO FROM C
+[user] write: identity=    [syscall] n=3 op=2 ...
+[user] write: 0x000000000001000
+[user] write: uptime=      [syscall] n=6 op=8 ...
+[user] write: 0x000000000261256
+```
+
+### The stack bug this exposed
+
+The first C run entered ring 3 but printed nothing. Root cause was a real
+address-space inconsistency that the hand-assembled demo had masked:
+`spaces::build_all()` maps the user stack frame at `USER_VBASE + PAGE`
+(0x4000_1000), while `enter_user_at()` set `RSP` from
+`paging::user_stack_top()` (0x4000_4ff8) — a different, unmapped page. The old
+multi-segment program used only absolute-address moves and never touched the
+stack; any C function prologue (`push rbp; mov rbp, rsp`) faults immediately.
+The fix adds `enter_user_at_with_stack(entry, stack_top)` so the exec path can
+supply the address actually mapped. No existing demo changed behaviour; the C
+programs run with the corrected stack.
+
+### What this is and is not
+
+It is a working path from C source to a running ring-3 program, with a real
+compiler and a real linker. It is not a libc: there is no malloc, no printf
+family, no writable `.data`/`.bss` segment, no static linking of third-party
+code, no PIC, no dynamic loader, and images must fit in one page. The syscall
+ABI is Malus's own, not POSIX or an external one — existing software cannot be recompiled
+unchanged. Those are the next steps toward actually porting existing programs:
+a wider ABI surface, writable data segments, and a minimal libc on top.
+
+## XXXVI. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

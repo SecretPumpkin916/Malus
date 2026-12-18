@@ -13,6 +13,9 @@
 *.png
 !assets/*.png
 
+# C userland: keep sources and linked ELFs, drop compiler intermediates
+programs/c/*.o
+
 # Editor / OS noise
 .DS_Store
 *.swp
