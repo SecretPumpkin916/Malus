@@ -294,7 +294,7 @@ fault_entry:
 // Ring-3-capable timer stub.  Separate global_asm block so it is assembled
 // only when a ring-3 demo is active: it calls `user_timer_dispatch`, provided
 // by preempt.rs (preempt_demo) or lifecycle.rs (lifecycle_demo), never both.
-#[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
+#[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo", feature = "pic_demo"))]
 core::arch::global_asm!(
     r#"
     .section .text, "ax"
@@ -360,7 +360,7 @@ user_timer_entry:
 // semantic: the dispatch retires the current process and iretqs into the next
 // one instead of saving the outgoing frame for a later resume.  Feature-gated
 // because `user_exit_dispatch` only exists under lifecycle_demo.
-#[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo"))]
+#[cfg(any(feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo", feature = "pic_demo"))]
 core::arch::global_asm!(
     r#"
     .section .text, "ax"

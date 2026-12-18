@@ -1092,7 +1092,31 @@ While fixing the boosted-quantum test, a latent v0.20 bug surfaced: when a quant
 
 ---
 
-## XXXIII. In One Sentence
+## XXXIII. Transitive priority inheritance — the borrow crosses hops
+
+§XXXII proved one-hop PIP: a high-class waiter lends its class to the lock owner.  That contract breaks the moment the wait chain is longer than one edge:
+
+```
+L (Background) holds lock A
+M (Utility)    holds lock B, then blocks on A
+H (Interactive) blocks on B
+```
+
+H cannot run until M drops B; M cannot run until L drops A.  A one-hop owner check boosts only M — L still crawls on its 1-tick slice while the whole chain waits.  §XXXIII closes the *transitive closure*:
+
+```
+effective(p) = max(declared(p), effective(w) for every w waiting on a lock p holds)
+```
+
+a fixed point over a finite hold/wait graph.  `pic_core.rs` (10 host tests) implements the graph with bounded locks/processes, propagates the borrow along every edge, cuts lock cycles instead of recursing forever (`detect_cycle`), and counts boosts/restorations as observable events.  Declared classes still never move up — P0 is intact; only the derived effective class travels.  Handoff on unlock goes to the waiter with the highest *effective* class (which may itself be borrowed from a deeper link).
+
+`pic_demo` drives the chain on real ring-3 processes: L (Background, q1) holds A; M (Utility, q4) takes B, then the kernel injects virtual Interactive waiter H on B (a virtual slot — only two address spaces exist, but inheritance needs no CR3).  H boosts M (hop 1); M's wait on A carries Interactive a second hop to L.  Serial evidence (0 faults): `H waits B -> M eff=3`, `M waits A -> L eff transitively=3`, L's six critical rounds all `eff=3` with `q=16`, then `UNLOCK pid=1 self_eff=0` (L returned), `UNLOCK pid=2 lock=1 self_eff=1 restored=2` (M returned, H promoted).  Post-critical share returns to `7543/1885 = 4.0016:1` — Utility's natural weight over Background; the borrow is temporary by construction.  411 host tests; five prior demos (pi/slice/qos/nice/preempt) re-verified with zero regressions.
+
+**Boundary:** two locks, two real CR3s plus one virtual waiter, transitive but no priority ceiling/protocol ceiling, no SMP.  This proves the borrow crosses multiple hops on the ring-3 path — not that a complete RTOS priority-protocol suite exists.
+
+---
+
+## XXXIV. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

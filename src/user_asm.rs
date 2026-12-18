@@ -836,6 +836,84 @@ user_pi_high:
     .size user_pi_high, .-user_pi_high
     .global user_pi_high_end
 user_pi_high_end:
+
+    /* ---- pic demo: L holds lock A (id 0), reports 6 critical rounds, unlocks ----
+     * OP_LOCK=14 / OP_UNLOCK=15 / OP_IDENTITY=2; lock id in RDI.
+     * Labels 50-59 keep clear of pi demo's 40-49. */
+    .align 16
+    .global user_pic_l
+    .type user_pic_l, @function
+user_pic_l:
+    movq $0, %rdi           /* lock A */
+    movq $14, %rax          /* OP_LOCK */
+    int $0x80
+    movq $6, %r14
+50: incq %r12
+    movq %r12, %rdi
+    movq $2, %rax           /* OP_IDENTITY: report r12 + effective */
+    int $0x80
+    movq $30000, %r13
+51: decq %r13
+    jnz 51b
+    decq %r14
+    jnz 50b
+    movq $0, %rdi           /* lock A */
+    movq $15, %rax          /* OP_UNLOCK: unwind the chain */
+    int $0x80
+52: incq %r12
+    movq $30000, %r13
+53: decq %r13
+    jnz 53b
+    jmp 52b
+    .size user_pic_l, .-user_pic_l
+    .global user_pic_l_end
+user_pic_l_end:
+
+    /* ---- pic demo: M holds lock B (id 1) then waits on A (id 0) ----
+     * After wake it owns A: unlock A, then unlock B (hands to virtual H),
+     * then spin forever.  r15 guards the one-shot sequence. */
+    .align 16
+    .global user_pic_m
+    .type user_pic_m, @function
+user_pic_m:
+    /* let L grab A first */
+    movq $2, %r14
+54: incq %r12
+    movq $20000, %r13
+55: decq %r13
+    jnz 55b
+    decq %r14
+    jnz 54b
+    cmpq $0, %r15
+    jnz 59f
+    movq $1, %r15
+    movq $1, %rdi           /* lock B */
+    movq $14, %rax          /* OP_LOCK -> H injection boosts M */
+    int $0x80
+    movq $1, %r14
+56: incq %r12
+    movq $20000, %r13
+57: decq %r13
+    jnz 57b
+    decq %r14
+    jnz 56b
+    movq $0, %rdi           /* lock A: blocks, transitively boosts L */
+    movq $14, %rax
+    int $0x80
+    movq $0, %rdi           /* unlock A (owned after handoff) */
+    movq $15, %rax
+    int $0x80
+    movq $1, %rdi           /* unlock B -> hand to virtual H */
+    movq $15, %rax
+    int $0x80
+59: incq %r12
+    movq $30000, %r13
+58: decq %r13
+    jnz 58b
+    jmp 59b
+    .size user_pic_m, .-user_pic_m
+    .global user_pic_m_end
+user_pic_m_end:
 "#,
     options(att_syntax),
 );
