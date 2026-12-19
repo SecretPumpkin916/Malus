@@ -69,9 +69,10 @@ impl Mouse {
         Self { decoder: MouseDecoder::new(), x, y, left_down: false }
     }
 
-    /// Feed one aux byte.  Returns Some((left_click, x, y, moved)) when a
-    /// full packet is assembled.
-    fn feed(&mut self, byte: u8) -> Option<(bool, usize, usize, bool)> {
+    /// Feed one aux byte.  Returns Some((left_click, left_release, x, y,
+    /// moved)) when a full packet is assembled.  Both edges are reported so
+    /// the shell can implement press-move-release window dragging.
+    fn feed(&mut self, byte: u8) -> Option<(bool, bool, usize, usize, bool)> {
         let packet = self.decoder.feed(byte)?;
         // PS/2 Y grows upward; Vintner's canvas grows downward.
         let nx = (self.x as isize + packet.dx as isize)
@@ -81,9 +82,15 @@ impl Mouse {
         let moved = nx != self.x || ny != self.y;
         self.x = nx;
         self.y = ny;
-        let click = packet.left && !self.left_down; // rising edge only
+        let click = packet.left && !self.left_down;    // rising edge
+        let release = !packet.left && self.left_down;  // falling edge
         self.left_down = packet.left;
-        Some((click, nx, ny, moved))
+        Some((click, release, nx, ny, moved))
+    }
+
+    /// Whether the primary button is currently held (for drag motion).
+    fn is_left_down(&self) -> bool {
+        self.left_down
     }
 }
 
@@ -334,7 +341,7 @@ pub fn run() -> ! {
              shell.window_count(), shell.focused());
     println!("[vbe]  framebuffer live at {:#010x}", info.lfb);
     println!("[vbe]  keys: a-z/0-9 type | Esc Launchpad | F1..F6 open apps");
-    println!("[vbe]  mouse: move to hover, left-click to activate | PS/2 stream mode");
+    println!("[vbe]  mouse: click to focus | drag title bar to move | drag bottom-right grip to resize");
     println!("[vbe]  F1 Finder F2 Terminal F3 Calc F4 Monitor F5 Settings F6 About");
     println!("[vbe]  interactive loop ready — mouse + keyboard live");
 
@@ -408,16 +415,25 @@ pub fn run() -> ! {
             }
         }
 
-        // Mouse: decode queued bytes into hover/click events.
+        // Mouse: decode queued bytes into hover / press / drag / release.
         while let Some(byte) = mouse_q.pop() {
-            if let Some((click, mx, my, moved)) = mouse.feed(byte) {
-                if moved {
-                    shell.hover(mx, my);
-                }
+            if let Some((click, release, mx, my, moved)) = mouse.feed(byte) {
+                // A press can start a window drag; deliver it before any
+                // motion from the same packet so the shell has a grab point.
                 if click {
                     shell.handle(vintner::Event::Click(mx, my));
                 }
-                if moved || click {
+                if moved {
+                    if mouse.is_left_down() {
+                        shell.handle(vintner::Event::Drag(mx, my));
+                    } else {
+                        shell.hover(mx, my);
+                    }
+                }
+                if release {
+                    shell.handle(vintner::Event::Drop);
+                }
+                if moved || click || release {
                     dirty = true;
                 }
             }
