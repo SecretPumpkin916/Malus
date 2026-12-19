@@ -393,7 +393,15 @@ fn self_check() -> Arbiter {
         let ver = store.create(vfs_core::ROOT, b"version",
             vfs_core::READ | vfs_core::WRITE, vfs_core::ALL).unwrap();
         let _ = store.write(ver, b"0.1.0-fuji", vfs_core::ALL);
-        println!("[vfs]   shell filesystem: /config /README /version");
+        // A real subdirectory so `cd` has somewhere to go and `cat motd`
+        // proves relative paths resolve against the new cwd.  Files are
+        // created via the VFS directly (Storage::create is file-only).
+        let etc = store.vfs.create(vfs_core::ROOT, b"etc",
+            vfs_core::Kind::Dir, vfs_core::ALL, vfs_core::ALL).unwrap();
+        let motd = store.vfs.create(etc, b"motd",
+            vfs_core::Kind::File, vfs_core::READ | vfs_core::WRITE, vfs_core::ALL).unwrap();
+        let _ = store.write(motd, b"cd works: relative paths resolve", vfs_core::ALL);
+        println!("[vfs]   shell filesystem: /config /README /version /etc/motd");
     }
     trace.push(Origin::Port, 0x41, got as u64, Class::Standard);
 

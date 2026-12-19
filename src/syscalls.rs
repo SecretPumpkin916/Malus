@@ -25,6 +25,8 @@ pub const OP_YIELD: u64 = 12;    /* voluntary scheduling point              */
 pub const OP_NICE: u64 = 13;     /* narrow own class (P0: downgrade only)    */
 pub const OP_LOCK: u64 = 14;     /* acquire mutex; sleep if held by another  */
 pub const OP_UNLOCK: u64 = 15;   /* release mutex; hand off + return borrow   */
+pub const OP_CHDIR: u64 = 16;    /* set cwd: path in RDI, 0 on success         */
+pub const OP_GETCWD: u64 = 17;   /* render cwd: buffer in RDI, len in RSI       */
 
 pub const DENIED: u64 = u64::MAX;
 pub const FD_STDOUT: u64 = 1;
@@ -118,5 +120,13 @@ mod tests {
     fn unknown_opcode_has_unmistakable_failure() {
         assert_ne!(DENIED, 0);
         assert_eq!(DENIED, u64::MAX);
+    }
+
+    #[test]
+    fn chdir_and_getcwd_opcodes_are_distinct() {
+        assert_eq!(OP_CHDIR, 16);
+        assert_eq!(OP_GETCWD, 17);
+        assert_ne!(OP_CHDIR, OP_GETCWD);
+        assert_ne!(OP_CHDIR, OP_EXIT); // 0 is the halt opcode, never a cwd call
     }
 }

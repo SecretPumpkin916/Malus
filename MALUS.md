@@ -1289,7 +1289,51 @@ This is the first Malus program that depends on a library rather than only on
 syscalls. It is still not POSIX, not dynamically linked, and not portable C —
 but it is the point where "port software over" stops being a slogan.
 
-## XXXVII. In One Sentence
+## XXXVII. A working directory — `cd` stops being a label
+
+The shell had `cat` and `ls`, but no `cd`. Adding the command was the easy
+part; the reason it had never existed is that **cwd was absent from every
+layer**: `Vfs::resolve` accepted absolute paths only, `Process` had no cwd
+field, and `syscall_dispatch` had no notion of a "current" directory to resolve
+against. A `cd` that merely printed a new prompt would have been a lie, so the
+path was built from the bottom up.
+
+**VFS — `resolve_from(base, path, grant)`.** Absolute paths still ignore the
+base and start at ROOT, so `cd /etc` and `cd subdir` share one code path;
+`.`/`..` are handled with the same EXEC-traverse checks as before, and `..`
+still cannot climb above root. `resolve(path, grant)` is now a thin wrapper
+with `base = ROOT`, so existing callers do not change. A companion
+`path_of(id, out)` walks the parent chain back to an absolute path for `pwd`.
+Six host tests cover relative resolution, absolute-ignores-base, dotdot at
+root, invalid base, and path rendering (12 VFS tests total).
+
+**Kernel — two new opcodes.** `OP_CHDIR(16)` resolves against the current cwd
+and commits the node only if it is a directory (`cd` to a file is refused);
+`OP_GETCWD(17)` renders the cwd into a user buffer. `OP_OPEN` and `OP_READDIR`
+now resolve through `resolve_from(cwd, ...)`, which is what makes `cat motd`
+work after `cd /etc`. cwd is held as a VFS node id in the single ring-3
+execution context — this demo has one shell process and `PROCS` is otherwise
+empty, so a per-process field would be a fiction; a future multi-task
+scheduler would move this one field into the current `Process`.
+
+**Shell — `cd`, `pwd`, and relative `ls`.** `cd` with no argument means home
+(`/`); `pwd` prints the live cwd; `ls` with no argument lists the cwd instead
+of always listing `/`. The boot filesystem gains a real `/etc` directory with
+`/etc/motd` so relative resolution has something to prove. `help` lists both
+new commands.
+
+**Verification — over a real PTY.** `mise run cd-demo` drives the shell with
+`expect` and asserts `pwd` → `/`, `cd /etc` → `pwd` → `/etc`, `ls` → `motd`,
+`cat motd` → `cd works: relative paths resolve`, `cd ..` → `pwd` → `/`,
+`cat README` (relative, from root), and `cd nowhere` → `cd: no such
+directory`. Piping bytes into `-serial stdio` does **not** work — QEMU polls
+COM1 byte-by-byte and a pipe is not a terminal, so the shell never sees the
+input and the GETC loop faults; that is a test-harness error, not a kernel
+bug (a known trap, re-learned here). `run-shell` no longer claims piping
+works. No regressions: `check`, 34 linker checks, `c-demo`, `libc-demo`, and
+the VFS/syscall/process host suites all pass.
+
+## XXXVIII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

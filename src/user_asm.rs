@@ -378,6 +378,16 @@ sh_dispatch:
     testl %eax, %eax
     jnz sh_do_ls
     movq %r13, %rdi
+    leaq sh_cmd_cd(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_cd
+    movq %r13, %rdi
+    leaq sh_cmd_pwd(%rip), %rsi
+    call sh_streq
+    testl %eax, %eax
+    jnz sh_do_pwd
+    movq %r13, %rdi
     leaq sh_cmd_ver(%rip), %rsi
     call sh_streq
     testl %eax, %eax
@@ -460,13 +470,56 @@ sh_cat_bad:
     jmp sh_prompt
 
 sh_do_ls:
-    leaq sh_root(%rip), %rdi
+    /* r15 = argument; empty resolves to cwd, absolute/relative both work. */
+    movq %r15, %rdi
     leaq sh_scratch(%rip), %rsi
     movl $511, %edx
     movl $7, %eax                 /* OP_READDIR */
     syscall
+    cmpq $-1, %rax
+    je sh_ls_bad
     movq %rax, %rdx
     leaq sh_scratch(%rip), %rsi
+    call sh_puts
+    jmp sh_prompt
+sh_ls_bad:
+    leaq sh_badcd(%rip), %rsi
+    movl $sh_badcd_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_cd:
+    /* r15 = argument (may be empty).  Empty means home = "/". */
+    movq %r15, %rdi
+    call sh_strlen
+    testq %rax, %rax
+    jnz sh_cd_call
+    leaq sh_root(%rip), %r15
+sh_cd_call:
+    movq %r15, %rdi               /* path in RDI */
+    movl $16, %eax                /* OP_CHDIR */
+    syscall
+    testq %rax, %rax              /* 0 = success, DENIED = u64::MAX */
+    jnz sh_cd_bad
+    jmp sh_prompt
+sh_cd_bad:
+    leaq sh_badcd(%rip), %rsi
+    movl $sh_badcd_len, %edx
+    call sh_puts
+    jmp sh_prompt
+
+sh_do_pwd:
+    leaq sh_scratch(%rip), %rdi   /* buffer in RDI */
+    movl $511, %esi               /* capacity in RSI */
+    movl $17, %eax                /* OP_GETCWD */
+    syscall
+    cmpq $-1, %rax                /* DENIED? */
+    je sh_prompt
+    movq %rax, %rdx               /* length returned in RAX */
+    leaq sh_scratch(%rip), %rsi
+    call sh_puts
+    leaq sh_nl(%rip), %rsi
+    movl $1, %edx
     call sh_puts
     jmp sh_prompt
 
@@ -589,6 +642,8 @@ sh_cmd_help:  .asciz "help"
 sh_cmd_echo:  .asciz "echo"
 sh_cmd_cat:   .asciz "cat"
 sh_cmd_ls:    .asciz "ls"
+sh_cmd_cd:    .asciz "cd"
+sh_cmd_pwd:   .asciz "pwd"
 sh_cmd_ver:   .asciz "version"
 sh_cmd_up:    .asciz "uptime"
 sh_cmd_clear: .asciz "clear"
@@ -599,12 +654,14 @@ sh_banner: .ascii "\nMalus shell 0.1 — type help\n"
     .equ sh_banner_len, . - sh_banner
 sh_ps1:    .ascii "malus> "
     .equ sh_ps1_len, . - sh_ps1
-sh_help:   .ascii "help    this list\necho    print arguments\ncat     show a file (cat /config)\nls      list root directory\nversion print ABI version\nuptime  scheduler ticks\nps      process table\nfork    spawn a child\nclear   clear screen\nexit    stop the system\n"
+sh_help:   .ascii "help    this list\necho    print arguments\ncat     show a file (cat /config)\nls      list a directory (ls /etc)\ncd      change directory (cd /etc, cd ..)\npwd     print working directory\nversion print ABI version\nuptime  scheduler ticks\nps      process table\nfork    spawn a child\nclear   clear screen\nexit    stop the system\n"
     .equ sh_help_len, . - sh_help
 sh_unknown: .ascii "unknown command\n"
     .equ sh_unknown_len, . - sh_unknown
 sh_nofile:  .ascii "cat: cannot open\n"
     .equ sh_nofile_len, . - sh_nofile
+sh_badcd:   .ascii "cd: no such directory\n"
+    .equ sh_badcd_len, . - sh_badcd
 sh_ps_out:  .ascii "  PID STATE    CR3      GEN\n  1   Running  0x40000000 0\n"
     .equ sh_ps_out_len, . - sh_ps_out
     .global user_shell_end

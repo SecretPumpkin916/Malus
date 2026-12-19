@@ -40,9 +40,14 @@ description = "Build the interactive shell variant"
 run = "CARGO_TARGET_DIR=target-shell cargo build --features shell_demo"
 
 [tasks.run-shell]
-description = "Boot the interactive shell (pipe commands into serial)"
+description = "Boot the interactive shell (needs a PTY; use `mise run cd-demo` for scripted input)"
 depends = ["build-shell"]
 run = "qemu-system-x86_64 -m 128M -display none -no-reboot -serial stdio -kernel target-shell/x86_64-malus/debug/malus"
+
+[tasks.cd-demo]
+description = "Drive the ring-3 shell over a real PTY and verify cd/pwd/relative paths"
+depends = ["build-shell"]
+run = "expect tools/boot/cd_demo.exp"
 
 [tasks.build-iso]
 description = "Build a bootable malus.iso with our own stage-1 bootloader"

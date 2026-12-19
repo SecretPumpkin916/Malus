@@ -41,7 +41,7 @@ mise run hybrid-test  # Fuse 4 kernel personalities + probe SMP topology
 | `src/tss_core.rs` / `src/tss.rs` | 64-bit TSS and descriptor (prepared; `ltr` rejected by this emulator) |
 | `src/elf_core.rs` | ELF64 parser + segment extraction, host-tested |
 | `src/syscalls.rs` | Syscall ABI (open/read/write/close/getc/readdir/uptime/exit) + bounded fd table |
-| `src/user_asm.rs` | User demos + interactive ring-3 shell (line editor, 8 commands) |
+| `src/user_asm.rs` | User demos + interactive ring-3 shell (line editor, 10 commands incl. cd/pwd) |
 | `tools/boot/` | 512-byte BIOS stage-1 + ISO/FAT12 builders (`build_iso.sh`) |
 | `tools/uefi/` | PE32+ EFI application: flat-kernel handoff into `long_mode_entry` |
 | `src/vfs_core.rs` | Pure namespace: inodes, absolute paths, grant-checked traversal |
@@ -141,7 +141,7 @@ loader.
 
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 
-**Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through a new `OP_GETC` syscall and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. The boot filesystem ships `/config`, `/README` and `/version`. This is the first workload that looks like a small operating system rather than a self-test.
+**Interactive shell**: `mise run run-shell` boots a ring-3 shell with `help`, `echo`, `cat <file>`, `ls`, `cd`, `pwd`, `version`, `uptime`, `clear` and `exit`. It reads COM1 through `OP_GETC` (a real PTY is required — piping bytes into `-serial stdio` does not work) and reaches files via `OP_OPEN`/`OP_READ`/`OP_READDIR` — the same grant-checked VFS the kernel uses. `cd` sets a per-context cwd through `OP_CHDIR`; `OP_OPEN`, `OP_READDIR` and `cat` then resolve relative paths against it (`Vfs::resolve_from`), and `pwd` renders it back via `OP_GETCWD`. The boot filesystem ships `/config`, `/README`, `/version` and `/etc/motd`. `mise run cd-demo` drives the shell over a real PTY and asserts `cd /etc` → `pwd` = `/etc`, `ls` lists the cwd, `cat motd` resolves relatively, `cd ..` returns to root, and a bad `cd` reports an error. This is the first workload that looks like a small operating system rather than a self-test.
 
 **Tier 2 foundations**: the heap now recycles memory (`heap_core.rs`), a bitmap PMM manages 4 KiB frames (`pmm_core.rs`), and a versioned snapshot codec (`persist_core.rs`) gives the RAM filesystem a real on-disk format. 131 host tests; boot self-check prints `[tier2] heap_frees=... pmm_free=... snapshot=...`.
 

@@ -1,0 +1,50 @@
+#!/usr/bin/expect -f
+# Drive the ring-3 shell over a real PTY.  Piping bytes into -serial stdio
+# does NOT work: QEMU polls COM1 byte-by-byte and a pipe is not a terminal,
+# so the shell sees nothing and the GETC loop faults.  expect puts the pty in
+# raw mode and forwards each keystroke, which is how a real console behaves.
+set timeout 40
+set kernel [lindex $argv 0]
+if {$kernel eq ""} { set kernel "target-shell/x86_64-malus/debug/malus" }
+set logfile "/tmp/malus-cd-demo.log"
+
+# Log the whole session to a file; reading it back is far more reliable than
+# piecing together expect_out(buffer) across a command loop.
+log_file -noappend $logfile
+spawn qemu-system-x86_64 -m 128M -display none -no-reboot \
+    -kernel $kernel -serial stdio
+
+expect "malus> "
+foreach cmd {pwd {cd /etc} pwd ls {cat motd} {cd ..} pwd {cat README} {cd nowhere} exit} {
+    send -- "$cmd\r"
+    if {$cmd eq "exit"} {
+        expect eof
+    } else {
+        expect "malus> "
+    }
+}
+log_file
+
+set fd [open $logfile r]
+set out [read $fd]
+close $fd
+
+# Assertions: every line must be present, or the shell lied about cwd.
+# The shell echoes input inline, so output looks like "pwd/etc" (no newline
+# before the path) — match the path right after the echoed command instead of
+# expecting a clean line.
+# dict maps needle -> failure message; braces group values with spaces.
+set checks [dict create \
+    "pwd/etc"                        "pwd after cd /etc did not print /etc" \
+    "lsmotd"                         "ls did not list the cwd directory" \
+    "cd works: relative paths resolve" "cat motd relative path failed" \
+    "cd ..malus> pwd/"               "pwd after cd .. did not print /" \
+    "cd: no such directory"          "bad cd did not report an error" \
+    "Malus 0.1.0"                    "cat README after cd .. failed"]
+dict for {needle msg} $checks {
+    if {[string first $needle $out] < 0} {
+        puts stderr "FAIL: $msg"
+        exit 1
+    }
+}
+puts "PASS: cd/pwd/ls/cat relative paths over PTY"

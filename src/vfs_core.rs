@@ -7,9 +7,11 @@
 //! carries a `u64` grant and the file's own mask is checked at access time —
 //! the same attenuation rule the rest of Malus uses.
 //!
-//! Paths are byte slices, absolute only.  `..` is honoured within the tree
-//! but can never climb above root.  A component longer than MAX_NAME is
-//! refused rather than truncated (no silent surprises).
+//! Paths are byte slices.  `resolve` keeps the original absolute-only rule;
+//! `resolve_from` adds a base directory so a process cwd can resolve relative
+//! paths.  `..` is honoured within the tree but can never climb above root.
+//! A component longer than MAX_NAME is refused rather than truncated (no
+//! silent surprises).
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -198,9 +200,23 @@ impl Vfs {
     /// stays at root.  Requires EXEC (traverse) on every directory entered,
     /// which is what stops a caller from walking a tree it cannot see.
     pub fn resolve(&self, path: &[u8], grant: u64) -> Result<u32, Error> {
-        if path.first() != Some(&b'/') { return Err(Error::BadName); }
-        let mut cur = ROOT;
-        let mut iter = path[1..].split(|b| *b == b'/').filter(|s| !s.is_empty());
+        self.resolve_from(ROOT, path, grant)
+    }
+
+    /// Resolve a path relative to `base`.  Absolute paths ignore `base` and
+    /// start at ROOT, which is what makes `cd /etc` and `cd subdir` share one
+    /// code path.  Traversal checks are identical to `resolve`: entering a
+    /// directory always needs EXEC, and `..` never climbs above root.
+    /// `base` must be a live directory node, otherwise `BadName`.
+    pub fn resolve_from(&self, base: u32, path: &[u8], grant: u64) -> Result<u32, Error> {
+        let base_node = self.nodes.get(base as usize).ok_or(Error::BadName)?;
+        if !base_node.used || base_node.kind != Kind::Dir { return Err(Error::BadName); }
+        let (mut cur, rest) = if path.first() == Some(&b'/') {
+            (ROOT, &path[1..])
+        } else {
+            (base, path)
+        };
+        let mut iter = rest.split(|b| *b == b'/').filter(|s| !s.is_empty());
         while let Some(comp) = iter.next() {
             let n = &self.nodes[cur as usize];
             if n.kind != Kind::Dir || grant & n.mask & EXEC == 0 {
@@ -217,6 +233,36 @@ impl Vfs {
         }
         self.opens.fetch_add(1, Ordering::Relaxed);
         Ok(cur)
+    }
+
+    /// Render a node's absolute path into `out` (e.g. `/etc/passwd`).  Used by
+    /// `getcwd` so the shell can show a real cwd instead of a hardcoded prompt.
+    /// Returns the byte length; `Overflow` if the buffer is too small.
+    pub fn path_of(&self, id: u32, out: &mut [u8]) -> Result<usize, Error> {
+        if id as usize >= MAX_NODES || !self.nodes[id as usize].used {
+            return Err(Error::NotFound);
+        }
+        let mut comps: [[u8; MAX_NAME]; 16] = [[0; MAX_NAME]; 16];
+        let mut lens = [0usize; 16];
+        let mut n = 0;
+        let mut cur = id;
+        while cur != ROOT && n < comps.len() {
+            let node = &self.nodes[cur as usize];
+            lens[n] = node.name().len();
+            comps[n][..lens[n]].copy_from_slice(node.name());
+            n += 1;
+            cur = node.parent;
+        }
+        if out.is_empty() { return Err(Error::Overflow); }
+        let mut at = 0;
+        out[at] = b'/'; at += 1; // root slash
+        for i in (0..n).rev() {
+            if at + lens[i] + 1 > out.len() { return Err(Error::Overflow); }
+            out[at..at + lens[i]].copy_from_slice(&comps[i][..lens[i]]);
+            at += lens[i];
+            if i > 0 { out[at] = b'/'; at += 1; }
+        }
+        Ok(at)
     }
 
     /// Number of children of a directory — the basis for `readdir`.
@@ -291,6 +337,56 @@ mod tests {
         assert_eq!(v.create(ROOT, b"", Kind::File, ALL, ALL), Err(Error::BadName));
         let id = v.resolve(b"/etc/passwd", ALL).unwrap();
         assert_eq!(v.write(id, &[7u8; MAX_DATA + 1], ALL), Err(Error::Overflow));
+    }
+
+    #[test]
+    fn relative_paths_resolve_from_base() {
+        let v = fixture();
+        let etc = v.resolve(b"/etc", ALL).unwrap();
+        // relative single component, dot, and dotdot climbing toward root
+        assert_eq!(v.resolve_from(etc, b"passwd", ALL).unwrap(),
+                   v.resolve(b"/etc/passwd", ALL).unwrap());
+        assert_eq!(v.resolve_from(etc, b"./passwd", ALL).unwrap(),
+                   v.resolve(b"/etc/passwd", ALL).unwrap());
+        assert_eq!(v.resolve_from(etc, b"..", ALL).unwrap(), ROOT);
+        assert_eq!(v.resolve_from(etc, b"../etc/passwd", ALL).unwrap(),
+                   v.resolve(b"/etc/passwd", ALL).unwrap());
+    }
+
+    #[test]
+    fn absolute_path_ignores_base() {
+        let v = fixture();
+        let etc = v.resolve(b"/etc", ALL).unwrap();
+        assert_eq!(v.resolve_from(etc, b"/etc/shadow", ALL).unwrap(),
+                   v.resolve(b"/etc/shadow", ALL).unwrap());
+    }
+
+    #[test]
+    fn dotdot_at_root_stays_at_root() {
+        let v = fixture();
+        let etc = v.resolve(b"/etc", ALL).unwrap();
+        assert_eq!(v.resolve_from(etc, b"../../../../..", ALL).unwrap(), ROOT);
+    }
+
+    #[test]
+    fn invalid_base_is_refused() {
+        let v = fixture();
+        let file = v.resolve(b"/etc/passwd", ALL).unwrap();
+        assert_eq!(v.resolve_from(file, b"x", ALL), Err(Error::BadName));
+        assert_eq!(v.resolve_from(NONE, b"x", ALL), Err(Error::BadName));
+    }
+
+    #[test]
+    fn path_of_renders_absolute_path() {
+        let v = fixture();
+        let mut out = [0u8; 64];
+        let n = v.path_of(ROOT, &mut out).unwrap();
+        assert_eq!(&out[..n], b"/");
+        let passwd = v.resolve(b"/etc/passwd", ALL).unwrap();
+        let n = v.path_of(passwd, &mut out).unwrap();
+        assert_eq!(&out[..n], b"/etc/passwd");
+        let tiny = &mut out[..4];
+        assert_eq!(v.path_of(passwd, tiny), Err(Error::Overflow));
     }
 
     #[test]

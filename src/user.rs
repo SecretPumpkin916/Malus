@@ -288,6 +288,10 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
     static mut PROCS: crate::process_core::ProcessTable =
         crate::process_core::ProcessTable::new();
     static mut VM: crate::vmm_core::Vmm = crate::vmm_core::Vmm::new();
+    // Current working directory, as a VFS node id.  This demo has a single
+    // ring-3 execution context (the shell), so cwd is global here; a future
+    // multi-task scheduler would move this field into the current Process.
+    static mut CWD: u32 = crate::vfs_core::ROOT;
     #[cfg(feature = "fork_demo")]
     static mut FORK_CHILD: usize = usize::MAX;
     let n = USER_SYSCALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
@@ -312,7 +316,7 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
         io::raw_byte(b'\n');
         loop { unsafe { core::arch::asm!("hlt", options(nostack)) }; }
     }
-    // opcode 3 == open: resolve an absolute path with the caller's grant.
+    // opcode 3 == open: resolve a path relative to cwd with the caller's grant.
     if opcode == OP_OPEN {
         let path = unsafe {
             core::slice::from_raw_parts(arg as *const u8, 32)
@@ -320,13 +324,37 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
         let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
         let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
         let grant = 0b111; // the demo's declared intent
-        match store.vfs.resolve(&path[..end], grant) {
+        match store.vfs.resolve_from(unsafe { CWD }, &path[..end], grant) {
             Ok(id) => {
                 let fd = unsafe { (*core::ptr::addr_of_mut!(FDS)).insert(id, grant) };
                 return fd.map(|f| f as u64).unwrap_or(DENIED);
             }
             Err(_) => return DENIED,
         }
+    }
+    // opcode 16 == chdir(path): resolve relative to cwd; target must be a
+    // directory.  On success commit the new cwd node; otherwise DENIED.
+    if opcode == OP_CHDIR {
+        let path = unsafe { core::slice::from_raw_parts(arg as *const u8, 32) };
+        let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        match store.vfs.resolve_from(unsafe { CWD }, &path[..end], 0b111) {
+            Ok(id) if store.vfs.nodes[id as usize].kind == crate::vfs_core::Kind::Dir => {
+                unsafe { CWD = id; }
+                return 0;
+            }
+            _ => return DENIED,
+        }
+    }
+    // opcode 17 == getcwd(buf, len): render cwd as an absolute path into the
+    // user buffer; returns byte length (excluding NUL) or DENIED.
+    if opcode == OP_GETCWD {
+        let buf = unsafe { core::slice::from_raw_parts_mut(arg as *mut u8, a1 as usize) };
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        return match store.vfs.path_of(unsafe { CWD }, buf) {
+            Ok(n) => n as u64,
+            Err(_) => DENIED,
+        };
     }
     // opcode 4 == read(fd, buf, len): re-check the fd's grant.
     if opcode == OP_READ {
@@ -361,7 +389,7 @@ pub extern "C" fn syscall_dispatch(frame_base: u64) -> u64 {
         let path = unsafe { core::slice::from_raw_parts(arg as *const u8, 32) };
         let end = path.iter().position(|b| *b == 0).unwrap_or(path.len());
         let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
-        let dir = match store.vfs.resolve(&path[..end], 0b111) {
+        let dir = match store.vfs.resolve_from(unsafe { CWD }, &path[..end], 0b111) {
             Ok(id) => id,
             Err(_) => return DENIED,
         };
