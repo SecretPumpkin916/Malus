@@ -261,6 +261,8 @@ grep -q 'strlen(banner)=15 cmp=0' /tmp/malus-libc-demo.log || {
   echo '[libc-demo] FAIL: cross-object string functions did not run'; exit 1; }
 grep -q 'runs=2 errno=0' /tmp/malus-libc-demo.log || {
   echo '[libc-demo] FAIL: .bss global write did not run'; exit 1; }
+grep -q 'malloc heap=32 first=0xab' /tmp/malus-libc-demo.log || {
+  echo '[libc-demo] FAIL: malloc/memset (user-mode SSE) did not run'; exit 1; }
 grep -q 'ring-3 program exited' /tmp/malus-libc-demo.log || {
   echo '[libc-demo] FAIL: program did not exit cleanly'; exit 1; }
 echo '[libc-demo] PASS: real libc ran in ring 3 with .data/.bss and cross-object calls'

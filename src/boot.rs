@@ -45,9 +45,14 @@ _start:
     movl $0xC0000083, 24(%eax) /* PDPT[3]: 3 GiB base | 1 GiB page */
     movl $0, 28(%eax)
 
-    /* PAE on */
+    /* PAE + SSE support for user mode.
+     * OSFXSR (bit 9) enables XSAVE/FXSAVE and lets SSE instructions run in
+     * ring 3; OSXMMEXCPT (bit 10) lets SIMD exceptions reach the IDT.
+     * clang -O2 lowers even a 32-byte memset to movdqu/punpcklbw/pshufd,
+     * so without these bits the first user-mode SSE op raises #UD and the
+     * task dies silently (no #PF, no serial output). */
     movl %cr4, %eax
-    orl  $0x20, %eax
+    orl  $0x620, %eax          /* PAE(0x20) | OSFXSR(0x200) | OSXMMEXCPT(0x400) */
     movl %eax, %cr4
 
     /* load the identity map */

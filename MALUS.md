@@ -1254,22 +1254,29 @@ translation unit that calls into it. QEMU serial proof:
 libc demo: build=24 banner=MALUS libc v0.1
 strlen(banner)=15 cmp=0
 runs=2 errno=0
+malloc heap=32 first=0xab
 ```
-`runs=2` is the important one: a `.bss` counter was written twice from ring 3
-and read back. That is the writable data segment working end to end.
+`runs=2` proves a `.bss` counter was written twice from ring 3 and read back —
+the writable data segment, end to end. `heap=32 first=0xab` proves the bump
+allocator returned arena memory and an SSE-wide `memset` reached it.
 
-**Two honest limits, found the hard way.** First, `printf` formats into a
-static `.bss` buffer, not a local `char[256]`: a co-resident stack array skews
-clang's va_list register-save area enough to fault this minimal image, so
-printf is non-reentrant — documented, not hidden. Second, the bump allocator
-compiles and links, but exercising `malloc` through `memset` still faults on
-an unresolved kernel-page issue; the demo deliberately does not call that
-path, and the boundary is stated rather than papered over. `free()` is a
-no-op, as a bump allocator deserves.
+**The bug behind two "honest limits", found and fixed.** The demo used to
+avoid `malloc`+`memset` and keep `printf`'s buffer in `.bss`, because both
+faulted silently in ring 3. The cause was not the linker, the stack frame,
+or the page tables — it was a single boot omission: CR4 had only PAE (0x20),
+without `OSFXSR` (bit 9) or `OSXMMEXCPT` (bit 10). clang -O2 lowers even a
+32-byte `memset` to `movdqu`/`punpcklbw`/`pshufd`, and the va_list register
+save area uses aligned SSE stores; any user-mode SSE op with OSFXSR clear
+raises #UD, which this kernel had no handler for, so the task died with no
+`#PF` and no serial output. Setting `CR4 = 0x620` at boot fixed both at once:
+`malloc(32)` + `memset` now print `heap=32 first=0xab`, and `printf` is back
+to a local stack buffer, hence reentrant. `free()` remains a no-op, as a
+bump allocator deserves.
 
 **Verification.** 34 host checks cover both the legacy one-segment images and
-the new two-segment libc image; `mise run libc-demo` greps all three output
-lines so a silent ring-3 crash cannot pass. No existing demo changed behaviour.
+the new two-segment libc image; `mise run libc-demo` greps all four output
+lines (including the `malloc`/`memset` SSE path) so a silent ring-3 crash
+cannot pass. No existing demo changed behaviour.
 
 This is the first Malus program that depends on a library rather than only on
 syscalls. It is still not POSIX, not dynamically linked, and not portable C —

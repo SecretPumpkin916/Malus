@@ -127,10 +127,12 @@ runs=2 errno=0
 That proves initialized globals (`.data`), a cross-object pointer relocation,
 cross-object calls, a va_list formatter, and a **written** `.bss` counter —
 all in ring 3. `mise run c-test` now runs 34 host checks including the
-two-segment libc image. Known limits: `printf` is non-reentrant (static
-buffer); the bump allocator's `free()` is a no-op; no FILE/POSIX/dynamic
-linking; and the malloc-through-`memset` path still faults on an unresolved
-kernel-page issue, so the demo does not exercise it.
+two-segment libc image. The demo now also exercises `malloc(32)` +
+`memset` (heap=32, first=0xab) and `printf` uses a local stack buffer, so it
+is reentrant. Both were unblocked by enabling `CR4.OSFXSR`/`OSXMMEXCPT` at
+boot: clang lowers even a 32-byte `memset` and va_list saves to SSE2, which
+faulted in ring 3 as #UD without those bits. Known limits: `free()` is a
+no-op; no FILE/POSIX/dynamic linking; no dynamic loader.
 
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 

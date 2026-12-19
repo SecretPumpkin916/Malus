@@ -22,5 +22,17 @@ void _start(void) {
     run_count++;
     malus_printf("runs=%d errno=%d\n", (long)run_count, (long)errno);
 
+    /* heap: bump allocator over the .bss arena.  malloc(32) returns arena[0];
+     * memset writes SSE-wide (clang lowers it to movdqu), so this also proves
+     * user-mode SSE works after CR4.OSFXSR was enabled at boot. */
+    void *p = malloc(32);
+    if (p != NULL) {
+        memset(p, 0xAB, 32);
+        malus_printf("malloc heap=%d first=%x\n",
+                     (long)heap_used(), (unsigned long)*(unsigned char *)p);
+    } else {
+        libc_puts("malloc FAILED");
+    }
+
     malus_exit(0);
 }

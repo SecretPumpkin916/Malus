@@ -17,7 +17,6 @@ const char *libc_banner = "MALUS libc v0.1";  /* .data pointer -> .rodata */
 #define ARENA_SIZE 4096
 static unsigned char arena[ARENA_SIZE];  /* .bss: malloc backing store */
 static size_t arena_used = 0;
-static char printf_buf[256];   /* .bss: formatter output buffer */
 
 /* ---- string.h ---------------------------------------------------------- */
 
@@ -77,14 +76,13 @@ size_t heap_used(void) { return arena_used; }
 
 /* ---- stdio.h: minimal formatted output --------------------------------- */
 
-/* malus_printf formats into a static .bss buffer rather than a local array.
- * Reason: clang's va_list register-save area uses aligned SSE stores, and a
- * co-resident stack array skews the frame enough to fault this minimal image.
- * The decimal conversion is done in place in the output buffer (no tmp[]).
- * Consequence: printf is NOT reentrant.  That is a documented limit, not a
- * surprise — say so instead of pretending it is a full libc. */
+/* malus_printf formats into a local stack buffer, so it is reentrant.
+ * The decimal conversion is done in place (no tmp[]).  This used to need a
+ * static .bss buffer because clang's va_list save area uses aligned SSE
+ * stores that faulted without CR4.OSFXSR; that root cause is now fixed at
+ * boot, so a normal stack frame works. */
 int malus_printf(const char *fmt, ...) {
-    char *out = printf_buf;
+    char out[256];
     int at = 0;
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
