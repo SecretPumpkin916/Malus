@@ -123,6 +123,9 @@ tail. The libc provides `memset/memcpy/memcmp/strlen/strcmp`, a bump `malloc`,
 libc demo: build=24 banner=MALUS libc v0.1
 strlen(banner)=15 cmp=0
 runs=2 errno=0
+malloc heap=32 first=0xab
+fmt u=4294967295 c=Z neg=-9223372036854775808
+memcpy=COPY memcmp=0
 ```
 That proves initialized globals (`.data`), a cross-object pointer relocation,
 cross-object calls, a va_list formatter, and a **written** `.bss` counter —
@@ -131,8 +134,10 @@ two-segment libc image. The demo now also exercises `malloc(32)` +
 `memset` (heap=32, first=0xab) and `printf` uses a local stack buffer, so it
 is reentrant. Both were unblocked by enabling `CR4.OSFXSR`/`OSXMMEXCPT` at
 boot: clang lowers even a 32-byte `memset` and va_list saves to SSE2, which
-faulted in ring 3 as #UD without those bits. Known limits: `free()` is a
-no-op; no FILE/POSIX/dynamic linking; no dynamic loader.
+faulted in ring 3 as #UD without those bits. The demo also checks `%u`, `%c`,
+`memcpy`/`memcmp`, and `%d` at `LONG_MIN` (signed negation would overflow).
+Known limits: `free()` is a no-op; no FILE/POSIX/dynamic linking; no dynamic
+loader.
 
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 

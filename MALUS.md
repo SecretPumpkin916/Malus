@@ -1255,10 +1255,16 @@ libc demo: build=24 banner=MALUS libc v0.1
 strlen(banner)=15 cmp=0
 runs=2 errno=0
 malloc heap=32 first=0xab
+fmt u=4294967295 c=Z neg=-9223372036854775808
+memcpy=COPY memcmp=0
 ```
 `runs=2` proves a `.bss` counter was written twice from ring 3 and read back —
 the writable data segment, end to end. `heap=32 first=0xab` proves the bump
-allocator returned arena memory and an SSE-wide `memset` reached it.
+allocator returned arena memory and an SSE-wide `memset` reached it. The last
+two lines close a documentation gap: `%u/%c` had been claimed in the README
+but were never implemented, and `memcpy/memcmp` were declared but never
+exercised. Both are now real. The `neg=-9223372036854775808` line also proves
+`%d` no longer overflows at `LONG_MIN` (negating it in signed long is UB).
 
 **The bug behind two "honest limits", found and fixed.** The demo used to
 avoid `malloc`+`memset` and keep `printf`'s buffer in `.bss`, because both
@@ -1274,9 +1280,10 @@ to a local stack buffer, hence reentrant. `free()` remains a no-op, as a
 bump allocator deserves.
 
 **Verification.** 34 host checks cover both the legacy one-segment images and
-the new two-segment libc image; `mise run libc-demo` greps all four output
-lines (including the `malloc`/`memset` SSE path) so a silent ring-3 crash
-cannot pass. No existing demo changed behaviour.
+the new two-segment libc image; `mise run libc-demo` greps all six output
+lines (including the `malloc`/`memset` SSE path, `%u/%c/LONG_MIN`, and
+`memcpy/memcmp`) so a silent ring-3 crash cannot pass. No existing demo
+changed behaviour.
 
 This is the first Malus program that depends on a library rather than only on
 syscalls. It is still not POSIX, not dynamically linked, and not portable C —

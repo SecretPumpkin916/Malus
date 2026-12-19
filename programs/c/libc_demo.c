@@ -34,5 +34,18 @@ void _start(void) {
         libc_puts("malloc FAILED");
     }
 
+    /* formatter coverage: %u unsigned decimal, %c char, %d with LONG_MIN
+     * (negative-magnitude conversion must not overflow signed long). */
+    malus_printf("fmt u=%u c=%c neg=%d\n",
+                 (unsigned long)4294967295UL, (int)'Z', (long)-9223372036854775807L - 1L);
+
+    /* memcpy/memcmp live in libc.o; copy a string into .bss-backed heap and
+     * compare it back. Both were declared in libc.h but never exercised. */
+    char *dst = (char *)malloc(16);
+    if (dst != NULL) {
+        memcpy(dst, "COPY", 5);
+        malus_printf("memcpy=%s memcmp=%d\n", dst, (long)memcmp(dst, "COPY", 5));
+    }
+
     malus_exit(0);
 }

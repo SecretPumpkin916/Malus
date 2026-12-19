@@ -94,14 +94,31 @@ int malus_printf(const char *fmt, ...) {
             const char *v = __builtin_va_arg(ap, const char *);
             if (v == NULL) v = "(null)";
             while (*v != '\0' && at < 250) out[at++] = *v++;
-        } else if (*p == 'd') {
-            long v = __builtin_va_arg(ap, long);
-            if (v < 0) { out[at++] = '-'; v = -v; }
+        } else if (*p == 'd' || *p == 'u') {
+            /* %d and %u share unsigned-magnitude conversion so LONG_MIN
+             * negates correctly: -LONG_MIN overflows signed long, but
+             * (unsigned long)0 - (unsigned long)v does not. */
+            char kind = *p;
+            unsigned long v;
+            if (kind == 'd') {
+                long sv = __builtin_va_arg(ap, long);
+                if (sv < 0) {
+                    out[at++] = '-';
+                    v = (unsigned long)0 - (unsigned long)sv;
+                } else {
+                    v = (unsigned long)sv;
+                }
+            } else {
+                v = __builtin_va_arg(ap, unsigned long);
+            }
             int start = at;
             do { out[at++] = (char)('0' + (v % 10)); v /= 10; } while (v && at < 250);
             for (int i = start, j = at - 1; i < j; i++, j--) {
                 char c = out[i]; out[i] = out[j]; out[j] = c;
             }
+        } else if (*p == 'c') {
+            int v = __builtin_va_arg(ap, int);   /* char promotes to int */
+            out[at++] = (char)v;
         } else if (*p == 'x') {
             unsigned long v = __builtin_va_arg(ap, unsigned long);
             out[at++]='0'; out[at++]='x';
