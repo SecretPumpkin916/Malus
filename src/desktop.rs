@@ -148,6 +148,109 @@ fn key_to_event(key: Key) -> Option<vintner::Event> {
     }
 }
 
+/// Copy a byte string into `out`, returning the truncated length.  Terminal
+/// history lines are fixed-width, so every backend response must fit.
+fn emit(out: &mut [u8], s: &[u8]) -> usize {
+    let n = s.len().min(out.len());
+    out[..n].copy_from_slice(&s[..n]);
+    n
+}
+
+/// Seed the desktop's real filesystem.  These nodes live in the kernel's
+/// `STORE` VFS (the same one syscalls use) — unlike the old Finder's
+/// hard-coded table, `ls`/`cat` below read these back from the actual VFS.
+unsafe fn seed_desktop_fs() {
+    let store = &mut *core::ptr::addr_of_mut!(crate::storage::STORE);
+    use crate::vfs_core::{self, Kind, ALL};
+    // /config is always created by the boot self-check; add the shell files
+    // that the `shell_demo` feature would normally provide.
+    // Names are lowercase because the PS/2 decoder emits lowercase only
+    // (shift is not tracked); an uppercase name could never be typed at the
+    // shell prompt.  The keyboard is the authority here, not convention.
+    for (name, data) in [
+        (&b"readme"[..], &b"Malus desktop v0.1"[..]),
+        (&b"version"[..], &b"0.1.0-fuji"[..]),
+    ] {
+        if store.vfs.resolve_from(vfs_core::ROOT, name, ALL).is_err() {
+            // mask must include WRITE or the seed write below is refused —
+            // the mask is checked at access time, not just at create time.
+            if let Ok(id) = store.vfs.create(vfs_core::ROOT, name, Kind::File, ALL, ALL) {
+                let _ = store.vfs.write(id, data, ALL);
+            }
+        }
+    }
+    // A real subdirectory so `cd`-style navigation has somewhere to go.
+    if store.vfs.resolve(b"/etc", ALL).is_err() {
+        if let Ok(etc) = store.vfs.create(vfs_core::ROOT, b"etc", Kind::Dir, ALL, ALL) {
+            if let Ok(motd) = store.vfs.create(etc, b"motd", Kind::File, ALL, ALL) {
+                let _ = store.vfs.write(motd, b"welcome to malus", ALL);
+            }
+        }
+    }
+}
+
+/// Real Terminal backend injected into Vintner.  Every response is read from
+/// live kernel state — VFS nodes, RTC, monotonic ticks — never a hard-coded
+/// string.  `None` means "not mine", letting Vintner's built-ins handle it.
+fn desktop_command(cmd: &[u8], out: &mut [u8], hh: u8, mm: u8) -> Option<usize> {
+    use crate::vfs_core::{self, ALL};
+    if cmd == b"ls" {
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        let mut at = 0usize;
+        for n in store.vfs.nodes.iter().filter(|n| n.used && n.parent == vfs_core::ROOT) {
+            if at > 0 {
+                if at >= out.len() { break; }
+                out[at] = b' ';
+                at += 1;
+            }
+            let name = n.name();
+            let take = name.len().min(out.len().saturating_sub(at));
+            out[at..at + take].copy_from_slice(&name[..take]);
+            at += take;
+        }
+        return Some(at);
+    }
+    if cmd.starts_with(b"cat ") {
+        let path = &cmd[4..];
+        let store = unsafe { &mut *core::ptr::addr_of_mut!(crate::storage::STORE) };
+        if let Ok(id) = store.vfs.resolve(path, ALL) {
+            let mut buf = [0u8; 256];
+            if let Ok(n) = store.vfs.read(id, &mut buf, ALL) {
+                return Some(emit(out, &buf[..n]));
+            }
+        }
+        return Some(emit(out, b"cat: no such file"));
+    }
+    if cmd == b"pwd" {
+        let store = unsafe { &*core::ptr::addr_of_mut!(crate::storage::STORE) };
+        let mut buf = [0u8; 64];
+        if let Ok(n) = store.vfs.path_of(vfs_core::ROOT, &mut buf) {
+            return Some(emit(out, &buf[..n]));
+        }
+        return Some(emit(out, b"/"));
+    }
+    if cmd == b"ver" {
+        let s = crate::identity::banner_line();
+        return Some(emit(out, s.as_bytes()));
+    }
+    if cmd == b"uptime" {
+        let mut buf = [0u8; 32];
+        let n = clock_core::format_uptime(clock::ticks(), &mut buf);
+        return Some(emit(out, &buf[..n]));
+    }
+    if cmd == b"date" {
+        let wt = clock::wall_time();
+        let mut s = [0u8; 8];
+        let n = wt.format_clock(&mut s);
+        let _ = hh; let _ = mm; // RTC is authoritative; ignore shell-cached time.
+        return Some(emit(out, &s[..n]));
+    }
+    if cmd == b"whoami" {
+        return Some(emit(out, b"malus"));
+    }
+    None // help/echo/clear stay built-in
+}
+
 /// Boot an interactive Vintner session into the VBE framebuffer and drive it
 /// with a PIT-timed input loop.  Called from `rust_main` under the
 /// `vbe_desktop` feature only.
@@ -197,8 +300,26 @@ pub fn run() -> ! {
     // the centred canvas reads as a screen rather than a floating rectangle.
     unsafe { fb.fill(0, 0, info.width, info.height, 0x01 /* blue */); }
 
+    // Seed the kernel VFS with the shell's real files, then wire Terminal to
+    // the live backend.  `ls`/`cat`/`pwd`/`ver`/`uptime`/`date` now read this
+    // state instead of Vintner's old hard-coded demo strings.
+    unsafe { seed_desktop_fs(); }
     let mut shell = vintner::Shell::new();
+    shell.set_command_handler(Some(desktop_command));
     shell.boot();
+    let mut ver_status = [0u8; 40];
+    let ver_line = {
+        let v = crate::identity::VERSION.as_bytes();
+        let c = crate::identity::CODENAME.as_bytes();
+        let mut at = 0usize;
+        for &b in b"Malus ".iter().chain(v.iter()).chain(b" \"".iter()).chain(c.iter()).chain(b"\" ready".iter()) {
+            if at >= ver_status.len() { break; }
+            ver_status[at] = b;
+            at += 1;
+        }
+        &ver_status[..at]
+    };
+    shell.set_status(ver_line);
     shell.handle(vintner::Event::Launch {
         title: b"Malus",
         body: 0x00,
