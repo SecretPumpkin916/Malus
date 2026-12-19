@@ -136,6 +136,12 @@ fn key_to_event(key: Key) -> Option<vintner::Event> {
         // Vintner's AppState uses 0x08 as erase; `\n` is the submit marker.
         Key::Backspace => Some(Event::Key(0x08)),
         Key::Enter => Some(Event::Key(b'\n')),
+        // Arrow keys drive Finder's ↑↓ navigation.  Vintner models only the
+        // vertical pair; Left/Right stay reserved until a shell action uses
+        // them, rather than being misreported as printable characters.
+        Key::Up => Some(Event::ArrowUp),
+        Key::Down => Some(Event::ArrowDown),
+        Key::Left | Key::Right => None,
         Key::Char(byte) => Some(Event::Key(byte)),
         Key::ToggleLaunchpad => Some(Event::ToggleLaunchpad),
         Key::Unknown(_) => None,
@@ -218,8 +224,13 @@ pub fn run() -> ! {
     unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
 
     println!("[vbe]  pit heartbeat armed: {} Hz, jiffies live", clock_core::PIT_HZ);
+    let boot_wt = clock::wall_time();
+    // Seed the shell's menu-bar clock from the real CMOS/RTC.  Vintner's
+    // `Tick` never advances its own clock — `set_clock` is the only writer —
+    // so without this the bar is stuck at the 09:41 default forever.
+    shell.set_clock(boot_wt.hour, boot_wt.minute);
     let mut boot_clock = [0u8; 32];
-    let boot_clock_len = clock::wall_time().format(&mut boot_clock);
+    let boot_clock_len = boot_wt.format(&mut boot_clock);
     println!("[vbe]  wall clock: {}",
         core::str::from_utf8(&boot_clock[..boot_clock_len]).unwrap_or("?"));
 
@@ -290,12 +301,18 @@ pub fn run() -> ! {
             }
         }
 
-        // Advance the desktop clock on real elapsed seconds.  Vintner treats
-        // one Tick as one simulated minute, so a wall-clock second maps to a
-        // minute on screen — an honest cadence given its fixed API.
+        // Once a second, re-read the RTC and sync the menu-bar clock.  Only
+        // `set_clock` writes Vintner's displayed time; `Tick` is just a
+        // heartbeat for its internal animation counter.  Reading CMOS here
+        // keeps the bar identical to the wall clock printed on the serial
+        // line, instead of the old "one Tick = one fake minute" drift.
         if clock_core::elapsed(last_tick, now, clock_core::PIT_HZ) {
             last_tick = now;
             shell.handle(vintner::Event::Tick);
+            let wt = clock::wall_time();
+            if wt.hour != shell.clock_hh || wt.minute != shell.clock_mm {
+                shell.set_clock(wt.hour, wt.minute);
+            }
             dirty = true;
         }
 

@@ -67,6 +67,10 @@ pub enum Key {
     Enter,
     Backspace,
     Escape,
+    Up,
+    Down,
+    Left,
+    Right,
     F(u8),       // 1..=6
     ToggleLaunchpad,
     Unknown(u8), // raw make code, kept for diagnostics
@@ -100,6 +104,11 @@ impl ScancodeDecoder {
             self.extended = false;
             return Some(match byte {
                 0x1C => Key::Enter,      // keypad enter
+                // Main arrow cluster emits E0-prefixed codes.
+                0x48 => Key::Up,
+                0x50 => Key::Down,
+                0x4B => Key::Left,
+                0x4D => Key::Right,
                 _ => Key::Unknown(byte),
             });
         }
@@ -112,6 +121,12 @@ impl ScancodeDecoder {
             0x01 => Escape,
             0x1C => Enter,
             0x0E => Backspace,
+            // Keypad arrows with NumLock off send bare set-1 codes too; some
+            // emulated keyboards emit these without the E0 prefix.
+            0x48 => Up,
+            0x50 => Down,
+            0x4B => Left,
+            0x4D => Right,
             0x3B..=0x40 => F(code - 0x3B + 1),
             // Letters, lowercase (shift is not tracked; shell is case-insensitive
             // for commands and this keeps the decoder stateless).
@@ -238,6 +253,20 @@ mod tests {
         let mut d = ScancodeDecoder::new();
         assert_eq!(d.feed(0x3B), Some(Key::F(1)));
         assert_eq!(d.feed(0x40), Some(Key::F(6)));
+    }
+
+    #[test]
+    fn decoder_arrows_bare_and_e0() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0x48), Some(Key::Up));
+        assert_eq!(d.feed(0x50), Some(Key::Down));
+        assert_eq!(d.feed(0x4B), Some(Key::Left));
+        assert_eq!(d.feed(0x4D), Some(Key::Right));
+        // Extended-prefix form from the main arrow cluster.
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x48), Some(Key::Up));
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x50), Some(Key::Down));
     }
 
     #[test]
