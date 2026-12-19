@@ -20,3 +20,5 @@ programs/c/*.o
 .DS_Store
 *.swp
 *.tmp
+
+*.miora

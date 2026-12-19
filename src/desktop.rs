@@ -32,6 +32,89 @@ unsafe fn inb(port: u16) -> u8 {
     v
 }
 
+#[inline(always)]
+unsafe fn outb(port: u16, value: u8) {
+    core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack));
+}
+
+/// Enable the PS/2 auxiliary device (mouse) and put it into stream mode so it
+/// emits 3-byte motion packets on its own.  The 8042 routes device bytes to
+/// port 0x60 and flags them with bit 5 of the status port (aux vs. keyboard).
+unsafe fn init_ps2_mouse() {
+    while inb(PS2_STATUS) & 0x01 != 0 {          // flush stale bytes
+        let _ = inb(PS2_DATA);
+    }
+    outb(PS2_STATUS, 0xA8);                      // enable auxiliary (mouse) port
+    outb(PS2_STATUS, 0xD4);                      // "write to mouse" -> next byte on 0x60
+    outb(PS2_DATA, 0xF4);                        // mouse: enable data reporting
+    for _ in 0..8 {                              // drain ACK (0xFA) + startup bytes
+        if inb(PS2_STATUS) & 0x01 == 0 { break; }
+        let _ = inb(PS2_DATA);
+    }
+}
+
+/// Accumulates the 3-byte PS/2 mouse packet: [flags, dx, dy].
+struct Mouse {
+    packet: [u8; 3],
+    idx: usize,
+    x: usize,
+    y: usize,
+    left_down: bool,
+}
+
+impl Mouse {
+    const fn new(x: usize, y: usize) -> Self {
+        Self { packet: [0; 3], idx: 0, x, y, left_down: false }
+    }
+
+    /// Feed one aux byte.  Returns Some((left_click, x, y, moved)) when a
+    /// full packet is assembled.  dx/dy are signed two's-complement deltas.
+    fn feed(&mut self, byte: u8) -> Option<(bool, usize, usize, bool)> {
+        self.packet[self.idx] = byte;
+        self.idx += 1;
+        if self.idx < 3 {
+            return None;
+        }
+        self.idx = 0;
+        let flags = self.packet[0];
+        let left = flags & 0x01 != 0;
+        let dx = self.packet[1] as i8 as isize;
+        let dy = self.packet[2] as i8 as isize;
+        // PS/2 Y grows upward; Vintner's canvas grows downward.
+        let nx = (self.x as isize + dx).clamp(0, (CANVAS_W - 1) as isize) as usize;
+        let ny = (self.y as isize - dy).clamp(0, (CANVAS_H - 1) as isize) as usize;
+        let moved = nx != self.x || ny != self.y;
+        self.x = nx;
+        self.y = ny;
+        let click = left && !self.left_down; // rising edge only
+        self.left_down = left;
+        Some((click, nx, ny, moved))
+    }
+}
+
+/// Draw a small arrow cursor at canvas coordinates (cx, cy), on top of the
+/// desktop.  7=pixel, 0=transparent, 8=shadow.
+unsafe fn draw_cursor(fb: &vbe::Framebuffer, ox: usize, oy: usize, cx: usize, cy: usize) {
+    const ARROW: [[u8; 7]; 10] = [
+        [7, 0, 0, 0, 0, 0, 0],
+        [7, 7, 0, 0, 0, 0, 0],
+        [7, 8, 7, 0, 0, 0, 0],
+        [7, 8, 8, 7, 0, 0, 0],
+        [7, 8, 8, 8, 7, 0, 0],
+        [7, 8, 8, 8, 8, 7, 0],
+        [7, 8, 8, 8, 8, 8, 7],
+        [7, 8, 8, 7, 7, 0, 0],
+        [7, 8, 7, 0, 0, 0, 0],
+        [7, 7, 0, 0, 0, 0, 0],
+    ];
+    for (row, bits) in ARROW.iter().enumerate() {
+        for (col, colour) in bits.iter().enumerate() {
+            if *colour == 0 { continue; }
+            let _ = fb.put(ox + cx + col, oy + cy + row, *colour);
+        }
+    }
+}
+
 /// Translate one PS/2 scancode (set 1, make code) into a Vintner event.
 ///
 /// QEMU's default keyboard speaks scancode set 1.  We only handle make codes
@@ -118,48 +201,62 @@ pub fn run() -> ! {
     });
     shell.handle(vintner::Event::Tick);
 
-    // The only bridge from app policy to hardware: Vintner emits virtual
-    // pixels, the kernel offsets them into the real framebuffer.
-    shell.paint(|x, y, colour| {
-        let _ = unsafe { fb.put(x + ox, y + oy, colour) };
-    });
+    unsafe { init_ps2_mouse(); }
+    let mut mouse = Mouse::new(CANVAS_W / 2, CANVAS_H / 2);
 
     println!("[vbe]  desktop painted: windows={} focused={:?}",
              shell.window_count(), shell.focused());
     println!("[vbe]  framebuffer live at {:#010x}", info.lfb);
     println!("[vbe]  keys: a-z/0-9 type | Esc Launchpad | F1..F6 open apps");
+    println!("[vbe]  mouse: move to hover, left-click to activate | PS/2 stream mode");
     println!("[vbe]  F1 Finder F2 Terminal F3 Calc F4 Monitor F5 Settings F6 About");
-    println!("[vbe]  interactive loop ready — try typing in the Terminal window");
+    println!("[vbe]  interactive loop ready — mouse + keyboard live");
 
-    // Full repaint: clear the canvas to wallpaper, then let Vintner redraw.
-    // We only touch the 320x200 canvas; the blue surround stays intact.
-    unsafe { fb.fill(ox, oy, CANVAS_W, CANVAS_H, 0x01); }
+    // Full repaint: wallpaper -> Vintner desktop -> cursor on top.
+    unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
     shell.paint(|x, y, colour| {
         let _ = unsafe { fb.put(x + ox, y + oy, colour) };
     });
+    unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
 
-    // Polled keyboard loop.  No IRQ, no PIC reprogramming: read the 8042
-    // status port, drain a make code, translate, dispatch, repaint.  When
-    // idle, `hlt` parks the CPU until the next interrupt wakes it.
+    // Polled PS/2 loop.  The 8042 status byte tells us whether the next byte
+    // on 0x60 came from the keyboard (bit5=0) or the mouse (bit5=1).  No IRQ,
+    // no PIC reprogramming; busy-poll with `pause` since there is no timer.
     loop {
         let status = unsafe { inb(PS2_STATUS) };
         if status & 0x01 != 0 {
-            let code = unsafe { inb(PS2_DATA) };
-            if code & 0x80 == 0 {
-                // make code only; ignore key-up to avoid double input
-                if let Some(ev) = scancode_to_event(code) {
+            let byte = unsafe { inb(PS2_DATA) };
+            if status & 0x20 != 0 {
+                // --- mouse: accumulate a 3-byte motion packet ---
+                if let Some((click, mx, my, moved)) = mouse.feed(byte) {
+                    if moved {
+                        shell.hover(mx, my);
+                    }
+                    if click {
+                        shell.handle(vintner::Event::Click(mx, my));
+                    }
+                    if moved || click {
+                        shell.handle(vintner::Event::Tick);
+                        unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
+                        shell.paint(|x, y, colour| {
+                            let _ = unsafe { fb.put(x + ox, y + oy, colour) };
+                        });
+                        unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
+                    }
+                }
+            } else if byte & 0x80 == 0 {
+                // --- keyboard: make code only, ignore key-up ---
+                if let Some(ev) = scancode_to_event(byte) {
                     shell.handle(ev);
                     shell.handle(vintner::Event::Tick);
-                    unsafe { fb.fill(ox, oy, CANVAS_W, CANVAS_H, 0x01); }
+                    unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
                     shell.paint(|x, y, colour| {
                         let _ = unsafe { fb.put(x + ox, y + oy, colour) };
                     });
+                    unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
                 }
             }
         } else {
-            // Do NOT `hlt` here: the desktop feature never unmasks IRQ1 and
-            // has no timer running, so an interrupt-gated sleep would never
-            // wake to notice a keypress.  Busy-poll with `pause` instead.
             core::hint::spin_loop();
         }
     }

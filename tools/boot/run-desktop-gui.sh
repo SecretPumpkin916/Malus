@@ -5,6 +5,8 @@
 # linear framebuffer the screenshots were captured from.  A PS/2 keyboard is
 # attached by default, so the guest's polled keyboard bridge receives keys:
 #
+#   mouse move ..... move the pointer; hover the Dock to magnify icons
+#   left click ..... click Dock icons, traffic lights, menu bar, windows
 #   a-z / 0-9 ...... type into the focused window (try the Terminal)
 #   Backspace ...... delete the last typed character
 #   Esc ............ toggle the Launchpad overview
@@ -24,7 +26,7 @@ if [ ! -f "$ISO" ]; then
 fi
 
 echo "[run-desktop] booting $ISO"
-echo "[run-desktop] keys: a-z/0-9 type | Esc Launchpad | F1..F6 open apps"
+echo "[run-desktop] mouse: move + left-click | keys: a-z/0-9 type | Esc Launchpad | F1..F6 apps"
 echo "[run-desktop] close the QEMU window to quit"
 
 exec qemu-system-x86_64 \
