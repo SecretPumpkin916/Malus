@@ -71,7 +71,9 @@ pub enum Key {
     Down,
     Left,
     Right,
-    F(u8),       // 1..=6
+    F(u8),       // 1..=8 (F7/F8 cycle workspaces)
+    /// Ctrl + digit 1..4 — switch to that workspace (0-based in the shell).
+    Workspace(u8),
     ToggleLaunchpad,
     Unknown(u8), // raw make code, kept for diagnostics
 }
@@ -84,10 +86,13 @@ pub enum Key {
 /// desynchronising the stream.
 pub struct ScancodeDecoder {
     extended: bool,
+    /// Left Ctrl make/break (0x1D/0x9D).  Held Ctrl turns digit keys into
+    /// workspace switches; the state is cleared on the matching break code.
+    ctrl: bool,
 }
 
 impl ScancodeDecoder {
-    pub const fn new() -> Self { Self { extended: false } }
+    pub const fn new() -> Self { Self { extended: false, ctrl: false } }
 
     /// Feed one raw byte; return a `Key` only when a full code is decoded.
     pub fn feed(&mut self, byte: u8) -> Option<Key> {
@@ -96,7 +101,11 @@ impl ScancodeDecoder {
             return None;
         }
         if byte & 0x80 != 0 {
-            // Break code: ignore, but if it follows E0 the prefix is done.
+            // Break code: ignore, but track Ctrl release and end any E0 prefix.
+            let code = byte & 0x7F;
+            if code == 0x1D {
+                self.ctrl = false;
+            }
             self.extended = false;
             return None;
         }
@@ -111,6 +120,16 @@ impl ScancodeDecoder {
                 0x4D => Key::Right,
                 _ => Key::Unknown(byte),
             });
+        }
+        // Left Ctrl make (0x1D) — no key event, just modifier state.
+        if byte == 0x1D {
+            self.ctrl = true;
+            return None;
+        }
+        // Ctrl + 1..4 (0x02..=0x05) becomes a workspace switch, so the digit
+        // is never also typed into the focused app's input line.
+        if self.ctrl && (0x02..=0x05).contains(&byte) {
+            return Some(Key::Workspace(byte - 0x02 + 1));
         }
         Some(Self::decode_set1(byte))
     }
@@ -127,7 +146,7 @@ impl ScancodeDecoder {
             0x50 => Down,
             0x4B => Left,
             0x4D => Right,
-            0x3B..=0x40 => F(code - 0x3B + 1),
+            0x3B..=0x42 => F(code - 0x3B + 1), // F1..F8; F7/F8 cycle workspaces
             // Letters, lowercase (shift is not tracked; shell is case-insensitive
             // for commands and this keeps the decoder stateless).
             0x1E => Char(b'a'), 0x30 => Char(b'b'), 0x2E => Char(b'c'),
@@ -253,6 +272,31 @@ mod tests {
         let mut d = ScancodeDecoder::new();
         assert_eq!(d.feed(0x3B), Some(Key::F(1)));
         assert_eq!(d.feed(0x40), Some(Key::F(6)));
+        assert_eq!(d.feed(0x41), Some(Key::F(7)));
+        assert_eq!(d.feed(0x42), Some(Key::F(8)));
+    }
+
+    #[test]
+    fn decoder_ctrl_digit_is_workspace_not_text() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0x1D), None); // Ctrl make
+        assert_eq!(d.feed(0x02), Some(Key::Workspace(1)));
+        assert_eq!(d.feed(0x05), Some(Key::Workspace(4)));
+        assert_eq!(d.feed(0x06), Some(Key::Char(b'5')), "Ctrl+5 is just 5 (no ws 5)");
+        assert_eq!(d.feed(0x9D), None); // Ctrl break
+        // After release, digits are ordinary characters again.
+        assert_eq!(d.feed(0x02), Some(Key::Char(b'1')));
+    }
+
+    #[test]
+    fn ctrl_state_clears_on_break_so_it_cannot_stick() {
+        let mut d = ScancodeDecoder::new();
+        d.feed(0x1D);                              // Ctrl down
+        assert_eq!(d.feed(0x02), Some(Key::Workspace(1)));
+        assert_eq!(d.feed(0x82), None);            // '2' break — Ctrl still held
+        assert_eq!(d.feed(0x03), Some(Key::Workspace(2)));
+        d.feed(0x9D);                              // Ctrl up
+        assert_eq!(d.feed(0x03), Some(Key::Char(b'2')));
     }
 
     #[test]

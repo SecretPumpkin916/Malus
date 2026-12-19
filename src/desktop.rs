@@ -128,6 +128,12 @@ fn key_to_event(key: Key) -> Option<vintner::Event> {
     use vintner::{AppId, Event};
     match key {
         Key::F(n) => {
+            // F7/F8 cycle workspaces; F1..F6 still open apps.
+            match n {
+                7 => return Some(Event::CycleWorkspace(-1)), // F7 = previous
+                8 => return Some(Event::CycleWorkspace(1)),  // F8 = next
+                _ => {}
+            }
             let app = match n {
                 1 => AppId::Finder,
                 2 => AppId::Terminal,
@@ -139,6 +145,8 @@ fn key_to_event(key: Key) -> Option<vintner::Event> {
             };
             Some(Event::OpenApp(app))
         }
+        // Ctrl+1..4 arrives as 1-based Workspace(n); the shell uses 0-based.
+        Key::Workspace(n) => Some(Event::SwitchWorkspace(n.saturating_sub(1))),
         Key::Escape => Some(Event::ToggleLaunchpad),
         // Vintner's AppState uses 0x08 as erase; `\n` is the submit marker.
         Key::Backspace => Some(Event::Key(0x08)),
@@ -366,6 +374,7 @@ pub fn run() -> ! {
              shell.window_count(), shell.focused());
     println!("[vbe]  framebuffer live at {:#010x}", info.lfb);
     println!("[vbe]  keys: a-z/0-9 type | Esc Launchpad | F1..F6 open apps");
+    println!("[vbe]  workspaces: Ctrl+1..4 jump | F7 prev | F8 next");
     println!("[vbe]  mouse: click to focus | drag title bar to move | drag bottom-right grip to resize");
     println!("[vbe]  F1 Finder F2 Terminal F3 Calc F4 Monitor F5 Settings F6 About");
     println!("[vbe]  interactive loop ready — mouse + keyboard live");
