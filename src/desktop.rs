@@ -196,6 +196,19 @@ unsafe fn seed_desktop_fs() {
     }
 }
 
+/// Real metrics backend injected into Vintner's Monitor.  Both figures come
+/// from live kernel state: the PIT monotonic tick counter and the heap
+/// allocator's accounting.  No fabricated CPU percentage — this kernel has no
+/// CPU-load sampler, so the panel visualises true uptime instead.
+fn desktop_metrics() -> vintner::Metrics {
+    vintner::Metrics {
+        uptime_secs: crate::clock::uptime_secs(),
+        ticks: crate::clock::ticks(),
+        mem_used: crate::heap::used() as u32,
+        mem_total: crate::heap::HEAP_SIZE as u32,
+    }
+}
+
 /// Real Terminal backend injected into Vintner.  Every response is read from
 /// live kernel state — VFS nodes, RTC, monotonic ticks — never a hard-coded
 /// string.  `None` means "not mine", letting Vintner's built-ins handle it.
@@ -313,6 +326,7 @@ pub fn run() -> ! {
     unsafe { seed_desktop_fs(); }
     let mut shell = vintner::Shell::new();
     shell.set_command_handler(Some(desktop_command));
+    shell.set_metrics_provider(Some(desktop_metrics));
     shell.boot();
     let mut ver_status = [0u8; 40];
     let ver_line = {
