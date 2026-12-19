@@ -74,6 +74,8 @@ pub enum Key {
     F(u8),       // 1..=8 (F7/F8 cycle workspaces)
     /// Ctrl + digit 1..4 — switch to that workspace (0-based in the shell).
     Workspace(u8),
+    /// Ctrl + Z — undo the last window close.
+    Undo,
     ToggleLaunchpad,
     Unknown(u8), // raw make code, kept for diagnostics
 }
@@ -87,7 +89,8 @@ pub enum Key {
 pub struct ScancodeDecoder {
     extended: bool,
     /// Left Ctrl make/break (0x1D/0x9D).  Held Ctrl turns digit keys into
-    /// workspace switches; the state is cleared on the matching break code.
+    /// workspace switches / undo; the state is cleared on the matching break
+    /// code so a stuck modifier cannot swallow ordinary typing.
     ctrl: bool,
 }
 
@@ -130,6 +133,10 @@ impl ScancodeDecoder {
         // is never also typed into the focused app's input line.
         if self.ctrl && (0x02..=0x05).contains(&byte) {
             return Some(Key::Workspace(byte - 0x02 + 1));
+        }
+        // Ctrl+Z must never also type 'z' into the focused app.
+        if self.ctrl && byte == 0x2C {
+            return Some(Key::Undo);
         }
         Some(Self::decode_set1(byte))
     }
@@ -297,6 +304,16 @@ mod tests {
         assert_eq!(d.feed(0x03), Some(Key::Workspace(2)));
         d.feed(0x9D);                              // Ctrl up
         assert_eq!(d.feed(0x03), Some(Key::Char(b'2')));
+    }
+
+    #[test]
+    fn decoder_ctrl_z_is_undo_not_a_typed_letter() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0x1D), None); // Ctrl make
+        assert_eq!(d.feed(0x2C), Some(Key::Undo));
+        assert_eq!(d.feed(0x2C), Some(Key::Undo), "repeatable while held");
+        assert_eq!(d.feed(0x9D), None); // Ctrl break
+        assert_eq!(d.feed(0x2C), Some(Key::Char(b'z')), "plain z still types");
     }
 
     #[test]

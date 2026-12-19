@@ -147,6 +147,7 @@ fn key_to_event(key: Key) -> Option<vintner::Event> {
         }
         // Ctrl+1..4 arrives as 1-based Workspace(n); the shell uses 0-based.
         Key::Workspace(n) => Some(Event::SwitchWorkspace(n.saturating_sub(1))),
+        Key::Undo => Some(Event::UndoClose),
         Key::Escape => Some(Event::ToggleLaunchpad),
         // Vintner's AppState uses 0x08 as erase; `\n` is the submit marker.
         Key::Backspace => Some(Event::Key(0x08)),
@@ -375,6 +376,7 @@ pub fn run() -> ! {
     println!("[vbe]  framebuffer live at {:#010x}", info.lfb);
     println!("[vbe]  keys: a-z/0-9 type | Esc Launchpad | F1..F6 open apps");
     println!("[vbe]  workspaces: Ctrl+1..4 jump | F7 prev | F8 next");
+    println!("[vbe]  windows: Ctrl+Z undo close | click menu-bar undo arrow");
     println!("[vbe]  mouse: click to focus | drag title bar to move | drag bottom-right grip to resize");
     println!("[vbe]  F1 Finder F2 Terminal F3 Calc F4 Monitor F5 Settings F6 About");
     println!("[vbe]  interactive loop ready — mouse + keyboard live");
