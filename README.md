@@ -104,14 +104,33 @@ and emits a static `ET_EXEC` at `0x4000_0000`. The kernel loads that image
 through the normal `elf_exec` path and enters it in ring 3. Serial evidence:
 `[user] write: HELLO FROM C`, and from sysinfo `identity=0x1000`,
 `uptime=0x261256` across 7 syscalls. `mise run build-c` compiles + links both
-programs; `mise run c-test` runs 21 host checks on the linker. Along the way a
+programs; `mise run c-test` runs 34 host checks on the linker. Along the way a
 real address-space bug was found and fixed: the exec path's user stack lived at
 a different virtual address than `enter_user_at()` assumed, so any C program
 with a stack prologue faulted — the old hand-assembled demo never used a stack
 and masked it. `enter_user_at_with_stack()` now lets the caller supply the
 mapped stack. This is the first toolchain that can turn C source into a
-runnable ring-3 program; it is still one page, no libc beyond raw syscalls,
-no writable data segment, no dynamic linking.
+runnable ring-3 program.
+
+**Minimal libc (`libc-demo`)**: `mise run libc-demo` boots a genuine **two-object
+C program** — `libc.c` + `libc_demo.c` — linked by the upgraded
+`link_elf.py`. The linker now emits two PT_LOAD segments (R+X code at
+`0x4000_0000`, R+W `.data`/`.bss` at `0x4000_2000`), resolves
+R_X86_64_64/PC32/PLT32 relocations across objects, and zero-fills the `.bss`
+tail. The libc provides `memset/memcpy/memcmp/strlen/strcmp`, a bump `malloc`,
+`errno`, and a `printf` supporting `%s/%d/%u/%x/%c`. Serial evidence:
+```
+libc demo: build=24 banner=MALUS libc v0.1
+strlen(banner)=15 cmp=0
+runs=2 errno=0
+```
+That proves initialized globals (`.data`), a cross-object pointer relocation,
+cross-object calls, a va_list formatter, and a **written** `.bss` counter —
+all in ring 3. `mise run c-test` now runs 34 host checks including the
+two-segment libc image. Known limits: `printf` is non-reentrant (static
+buffer); the bump allocator's `free()` is a no-op; no FILE/POSIX/dynamic
+linking; and the malloc-through-`memset` path still faults on an unresolved
+kernel-page issue, so the demo does not exercise it.
 
 **UEFI**: `malus-uefi.img` is a FAT12 image with `EFI/BOOT/BOOTX64.EFI` — `dd` it to a USB stick for UEFI machines. `tools/uefi/` builds a PE32+ EFI application that jumps into the kernel's 64-bit `long_mode_entry`. The ISO also carries a second El Torito UEFI section. The EFI binary and FAT structure are validated; end-to-end UEFI boot was not testable in this QEMU/OVMF build (no FS0: for the ISO, shell serial-input issues), so the UEFI path awaits real-hardware confirmation.
 

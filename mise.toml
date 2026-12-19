@@ -124,7 +124,7 @@ rustc --test --edition 2021 tests/kernel_core.rs -o /tmp/malus-core-test
 [tasks.check]
 description = "Verify naming invariants and that the kernel builds"
 run = """
-if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=target-slice --exclude-dir=target-pi --exclude-dir=target-pic --exclude-dir=target-hybrid --exclude-dir=target-c --exclude-dir=.git; then
+if grep -rin 'l[i]n[u]x' . --exclude-dir=target --exclude-dir=target-user --exclude-dir=target-space --exclude-dir=target-fault --exclude-dir=target-elf --exclude-dir=target-shell --exclude-dir=target-exec --exclude-dir=target-vbe --exclude-dir=target-virtio --exclude-dir=target-pf --exclude-dir=target-exec2 --exclude-dir=target-upf --exclude-dir=target-cow --exclude-dir=target-fork --exclude-dir=target-preempt --exclude-dir=target-qos --exclude-dir=target-life --exclude-dir=target-wait --exclude-dir=target-nice --exclude-dir=target-slice --exclude-dir=target-pi --exclude-dir=target-pic --exclude-dir=target-hybrid --exclude-dir=target-c --exclude-dir=target-libc --exclude-dir=.git; then
   echo 'FAIL: foreign name found'; exit 1
 else
   echo 'PASS: tree is clean'
@@ -134,7 +134,7 @@ cargo build 2>&1 | grep -E '^error' && exit 1 || echo 'PASS: builds'
 
 [tasks.clean]
 description = "Remove build output"
-run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice target-slice target-pi target-pic target-hybrid target-c && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
+run = "cargo clean && rm -rf target-user target-space target-fault target-vbe target-virtio target-pf target-exec2 target-upf target-cow target-fork target-preempt target-qos target-life target-wait target-nice target-slice target-pi target-pic target-hybrid target-c target-libc && rm -f /tmp/malus-serial.txt /tmp/malus-user.txt desktop.ppm /tmp/malus-virtio-disk.img"
 
 [tasks.all]
 description = "Check, test and boot"
@@ -208,16 +208,22 @@ timeout 15 qemu-system-x86_64 -m 128M -display none -no-reboot \
 description = "Compile programs/c/*.c with clang and link into runnable ELF64 images"
 run = """
 set -e
-for name in hello sysinfo; do
+for name in hello sysinfo libc libc_demo; do
   clang -target x86_64-unknown-none -ffreestanding -fno-pic \
     -fno-stack-protector -mno-red-zone -O2 -c \
     programs/c/$name.c -o programs/c/$name.o
+done
+for name in hello sysinfo; do
   python3 tools/boot/link_elf.py programs/$name.elf programs/c/$name.o
 done
+# libc is a second translation unit: link it together with the demo so
+# cross-object symbols and the writable .data/.bss segments are exercised.
+python3 tools/boot/link_elf.py programs/libc_demo.elf \
+  programs/c/libc.o programs/c/libc_demo.o
 """
 
 [tasks.c-test]
-description = "Host tests for the pure-Python ELF linker (21 checks)"
+description = "Host tests for the pure-Python ELF linker (34 checks)"
 run = "python3 tools/boot/test_link_elf.py"
 
 [tasks.c-demo]
@@ -237,6 +243,27 @@ grep -q 'write: HELLO FROM C' /tmp/malus-c-demo.log || {
 grep -q 'ring-3 program exited' /tmp/malus-c-demo.log || {
   echo '[c-demo] FAIL: C program did not exit cleanly'; exit 1; }
 echo '[c-demo] PASS: clang-built C ran in ring 3 and exited'
+"""
+
+[tasks.libc-demo]
+description = "Boot a two-object libc program: .data/.bss, cross-object calls, printf"
+depends = ["build-c"]
+run = """
+set -e
+CARGO_TARGET_DIR=target-libc cargo build --features libc_demo
+timeout 15 qemu-system-x86_64 -m 128M -display none -no-reboot \
+  -kernel target-libc/x86_64-malus/debug/malus -serial stdio \
+  > /tmp/malus-libc-demo.log 2>&1 || test $? -eq 124
+cat /tmp/malus-libc-demo.log
+grep -q 'libc demo: build=24 banner=MALUS libc v0.1' /tmp/malus-libc-demo.log || {
+  echo '[libc-demo] FAIL: .data globals / cross-object printf did not run'; exit 1; }
+grep -q 'strlen(banner)=15 cmp=0' /tmp/malus-libc-demo.log || {
+  echo '[libc-demo] FAIL: cross-object string functions did not run'; exit 1; }
+grep -q 'runs=2 errno=0' /tmp/malus-libc-demo.log || {
+  echo '[libc-demo] FAIL: .bss global write did not run'; exit 1; }
+grep -q 'ring-3 program exited' /tmp/malus-libc-demo.log || {
+  echo '[libc-demo] FAIL: program did not exit cleanly'; exit 1; }
+echo '[libc-demo] PASS: real libc ran in ring 3 with .data/.bss and cross-object calls'
 """
 
 [tasks.user-pf-test]

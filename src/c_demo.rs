@@ -9,10 +9,21 @@
 use crate::io;
 use crate::{elf_exec, spaces, user};
 
+// The libc demo is a two-object image with writable .data/.bss; the plain
+// c_demo keeps the single-object hello program.  Both travel the same exec
+// path — only the ELF bytes differ.
+#[cfg(feature = "libc_demo")]
+static C_ELF: &[u8] = include_bytes!("../programs/libc_demo.elf");
+#[cfg(not(feature = "libc_demo"))]
 static C_ELF: &[u8] = include_bytes!("../programs/hello.elf");
 
+#[cfg(feature = "libc_demo")]
+const LABEL: &str = "[c] libc demo ELF: ";
+#[cfg(not(feature = "libc_demo"))]
+const LABEL: &str = "[c] clang-built ELF: ";
+
 pub fn run() -> ! {
-    io::raw_str("[c] clang-built ELF: ");
+    io::raw_str(LABEL);
     io::raw_u64(C_ELF.len() as u64);
     io::raw_str(" bytes\n");
 

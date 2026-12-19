@@ -74,6 +74,8 @@ c-test:
     mise run c-test
 c-demo:
     mise run c-demo
+libc-demo:
+    mise run libc-demo
 
 # Clean every build tree and temp transcript.
 clean:

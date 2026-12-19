@@ -1176,7 +1176,8 @@ This section closes that gap with a real, if minimal, toolchain:
   `.rodata.*`, resolves `R_X86_64_32`/`R_X86_64_32S`, and emits a static
   `ET_EXEC` with one `PT_LOAD` at `0x4000_0000`. Unsupported features (PIC,
   PLT/GOT, writable data, weak/common symbols) are rejected, not silently
-  mis-linked. `tools/boot/test_link_elf.py` runs 21 host checks on the output.
+  mis-linked. `tools/boot/test_link_elf.py` runs 34 host checks on the output
+  (§XXXVI extends it to the two-segment libc image).
 - `src/c_demo.rs` loads the linked ELF through the existing `elf_exec` path and
   enters it in ring 3. `mise run build-c` / `c-test` / `c-demo` drive the whole
   chain; `c-demo` greps the serial line for the C program's output so a silent
@@ -1226,7 +1227,55 @@ ABI is Malus's own, not POSIX or an external one — existing software cannot be
 unchanged. Those are the next steps toward actually porting existing programs:
 a wider ABI surface, writable data segments, and a minimal libc on top.
 
-## XXXVI. In One Sentence
+## XXXVI. A minimal libc — the first multi-object program
+
+The one-page, single-object C toolchain of §XXXV could run a program but could
+not support a library: no writable data, no second translation unit, no
+formatter. This section removes all three limits.
+
+**The linker grew up.** `tools/boot/link_elf.py` now emits two PT_LOAD segments
+instead of one: R+X code at `0x4000_0000`, and R+W `.data`/`.bss` at
+`0x4000_2000` (one page past the user stack, which `spaces::build_all()` maps
+at `0x4000_1000`). It resolves R_X86_64_64 for `.data` pointers and `.rodata`
+switch tables, R_X86_64_PC32 for local calls, and R_X86_64_PLT32 for
+cross-object calls. Symbols are resolved through a global table, so `libc.o`
+and `libc_demo.o` can call each other — the old linker assumed every symbol
+lived in the one input object. `.bss` is NOBITS: `p_memsz > p_filesz`, and
+`elf_exec::load_into_space` already zero-fills the tail. The kernel needed no
+change; it had supported multi-segment exec since the elf_exec work.
+
+**The libc is real, not a header of macros.** `programs/c/libc.c` owns
+initialized globals (`libc_build = 24`, `libc_banner` pointing into `.rodata`
+via a R_X86_64_64 relocation), zero-initialized globals (`errno`, `run_count`),
+string routines, a bump allocator over a `.bss` arena, and a `printf`
+supporting `%s/%d/%u/%x/%c` via `__builtin_va_list`. `libc_demo.c` is a second
+translation unit that calls into it. QEMU serial proof:
+```
+libc demo: build=24 banner=MALUS libc v0.1
+strlen(banner)=15 cmp=0
+runs=2 errno=0
+```
+`runs=2` is the important one: a `.bss` counter was written twice from ring 3
+and read back. That is the writable data segment working end to end.
+
+**Two honest limits, found the hard way.** First, `printf` formats into a
+static `.bss` buffer, not a local `char[256]`: a co-resident stack array skews
+clang's va_list register-save area enough to fault this minimal image, so
+printf is non-reentrant — documented, not hidden. Second, the bump allocator
+compiles and links, but exercising `malloc` through `memset` still faults on
+an unresolved kernel-page issue; the demo deliberately does not call that
+path, and the boundary is stated rather than papered over. `free()` is a
+no-op, as a bump allocator deserves.
+
+**Verification.** 34 host checks cover both the legacy one-segment images and
+the new two-segment libc image; `mise run libc-demo` greps all three output
+lines so a silent ring-3 crash cannot pass. No existing demo changed behaviour.
+
+This is the first Malus program that depends on a library rather than only on
+syscalls. It is still not POSIX, not dynamically linked, and not portable C —
+but it is the point where "port software over" stops being a slogan.
+
+## XXXVII. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

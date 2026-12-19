@@ -112,6 +112,67 @@ def test_sysinfo():
     check("has OP_UPTIME immediate", b"\xb8\x08\x00\x00\x00" in body)
 
 
+def program_headers(d, h):
+    """Return all PT_LOAD headers as dicts."""
+    out = []
+    for i in range(h["phnum"]):
+        p = h["phoff"] + i * h["phentsize"]
+        ptype, flags, off, vaddr, paddr, filesz, memsz, align = \
+            struct.unpack_from("<IIQQQQQQ", d, p)
+        out.append(dict(ptype=ptype, flags=flags, off=off, vaddr=vaddr,
+                        filesz=filesz, memsz=memsz, align=align))
+    return out
+
+
+def compile_and_link_multi(names, output_name):
+    tmp = tempfile.mkdtemp(prefix="malus-libc-test-")
+    objs = []
+    for name in names:
+        obj = os.path.join(tmp, name + ".o")
+        src = os.path.join(CSRC, name + ".c")
+        subprocess.run(CLANG_ARGS + [src, "-o", obj], check=True)
+        objs.append(obj)
+    elf = os.path.join(tmp, output_name + ".elf")
+    out = subprocess.run([sys.executable, LINK, elf] + objs,
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip())
+    return open(elf, "rb").read()
+
+
+def test_libc_two_objects():
+    print("test: libc.c + libc_demo.c link into a two-segment ET_EXEC")
+    d = compile_and_link_multi(["libc", "libc_demo"], "libc_demo")
+    h = parse_elf(d)
+    check("libc ET_EXEC", h["type"] == 2)
+    check("libc x86_64", h["machine"] == 62)
+    phdrs = program_headers(d, h)
+    check("two PT_LOAD segments", len(phdrs) == 2, f"got {len(phdrs)}")
+    if len(phdrs) != 2:
+        return
+    code, data = phdrs
+    check("code is R+X", code["flags"] & 5 == 5, f"got {code['flags']}")
+    check("code at BASE", code["vaddr"] == 0x40000000)
+    check("data is R+W", data["flags"] & 6 == 6, f"got {data['flags']}")
+    check("data at 0x40002000", data["vaddr"] == 0x40002000,
+          f"got {hex(data['vaddr'])}")
+    check("data bss tail: memsz > filesz", data["memsz"] > data["filesz"],
+          f"memsz={data['memsz']} filesz={data['filesz']}")
+    check("entry inside code segment",
+          code["vaddr"] <= h["entry"] < code["vaddr"] + code["filesz"],
+          f"entry={hex(h['entry'])}")
+    # Cross-object strings and the initialized .data pointer must survive.
+    body = d[code["off"]:code["off"] + code["filesz"]]
+    dbody = d[data["off"]:data["off"] + data["filesz"]]
+    check("format string present", b"libc demo: build=%d" in body)
+    check("banner in rodata", b"MALUS libc v0.1" in body)
+    check("libc_build initialized in .data",
+          any(struct.unpack_from("<I", dbody, o)[0] == 24
+              for o in range(0, max(0, len(dbody) - 4), 8)))
+    # PLT32 cross-object calls: 'call rel32' (e8) must exist in the text.
+    check("has cross-object call", b"\xe8" in body)
+
+
 def test_self_test():
     print("test: link_elf.py --self-test")
     out = subprocess.run([sys.executable, LINK, "--self-test"],
@@ -123,6 +184,7 @@ def main():
     test_self_test()
     test_hello()
     test_sysinfo()
+    test_libc_two_objects()
     print(f"\n{passed} passed, {failed} failed")
     return 1 if failed else 0
 
