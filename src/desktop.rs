@@ -320,10 +320,11 @@ pub fn run() -> ! {
         &ver_status[..at]
     };
     shell.set_status(ver_line);
-    shell.handle(vintner::Event::Launch {
-        title: b"Malus",
-        body: 0x00,
-    });
+    // NOTE: a previous build fired Event::Launch{b"Malus"} here.  That maps
+    // to an About window, and launch_app raises + focuses the new window —
+    // stealing focus from the Terminal that boot deliberately left focused.
+    // The version greeting is already in the status bar above; no extra
+    // window, so keystrokes land in the Terminal where the shell lives.
     shell.handle(vintner::Event::Tick);
 
     unsafe { init_ps2_mouse(); }
