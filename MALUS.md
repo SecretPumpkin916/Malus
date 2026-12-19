@@ -1333,7 +1333,68 @@ bug (a known trap, re-learned here). `run-shell` no longer claims piping
 works. No regressions: `check`, 34 linker checks, `c-demo`, `libc-demo`, and
 the VFS/syscall/process host suites all pass.
 
-## XXXVIII. In One Sentence
+## XXXVIII. The desktop stops spinning — real time, real input
+
+The VBE desktop had three symptoms that looked unrelated: it felt laggy, its
+clock never tracked wall time, and fast keypresses vanished. They were one
+bug. `desktop::run()` busy-polled the 8042 with `spin_loop` and repainted the
+whole 1024×768 framebuffer for every byte; the 8259 masked every IRQ but
+IRQ0, and the PIT — armed only in `start_preemption()` — was never touched on
+the desktop path. No timer, no interrupts, no cadence: the CPU cooked while
+the clock stood still and bytes arrived during a repaint got overwritten in
+the 8042's one-byte buffer.
+
+**A dedicated heartbeat, not the scheduler timer.** The obvious move —
+reuse vector 0x20's `timer_entry` — is wrong: that stub saves an actor frame
+and returns with `ret` after a context switch, but the desktop runs on the
+boot stack with no `Runtime` installed. `desktop_timer_entry` (`int_asm.rs`)
+is a separate ring-0 stub that preserves only caller-saved GPRs, calls
+`desktop_timer_tick()` (bump jiffies + EOI), and returns with `iretq` to the
+exact instruction it interrupted. `desktop::run()` now installs the IDT,
+remaps the PIC, arms the PIT, points vector 0x20 at that stub, then `sti; hlt`s
+once per tick.
+
+**The PIT was ten times too fast.** `pit.rs` programmed divider 1193 with a
+comment claiming ~100 Hz; the local calc tool gave 1193182/1193 = 1000.15 Hz.
+A 14-second QEMU run had logged `uptime=100s` and a wall clock racing ahead.
+The correct divider is 11932 (≈100 Hz). After the fix, the same window logs
+`uptime=10s` and the clock advances one second per second. Two host tests in
+`clock_core` lock the jiffy math to `PIT_HZ = 100`.
+
+**Time: two clocks, kept separate.** `clock_core` is pure arithmetic —
+BCD decode (`0x59 → 59`, bad nibbles → 0), jiffies→seconds/millis, uptime
+formatting, RTC field decoding. `clock.rs` reads CMOS registers 0x00/02/04/
+07/08/09/0x32 once, decodes UTC, and applies a single configurable offset
+(UTC+8) for civil time. QEMU's CMOS holds UTC; the first run showed `01:15`
+while the host read `09:15` — the eight-hour gap was the timezone, printed
+as `[clock] wall=2026-12-19 09:16:23 uptime=10s` after the fix. Monotonic
+uptime never consults the RTC and never jumps; wall time is allowed to jump
+and is never used for scheduling.
+
+**Input: queue first, decode later.** `input_core::ByteQueue` is a fixed
+power-of-two SPSC ring whose push never blocks or allocates; the heartbeat
+drains *all* pending 8042 bytes into key and mouse queues in one pass, with
+the aux flag (status bit 5) captured before the data read so the source stays
+unambiguous. `ScancodeDecoder` then runs outside the drain, handling break
+codes, E0 escapes (keypad Enter), and function keys; Enter is a distinct
+`Key`, not the old `b'\n'` folded into a character. `MouseDecoder` frames the
+3-byte stream packet and resynchronises after a dropped header. A host test
+reproduces the exact loss case — two bytes arriving during a repaint — and
+proves both survive. 20 host tests total (11 clock + 9 input).
+
+**Verified, with an honest boundary.** `mise run desktop-shot` and
+`interactive_test.py` boot the ISO, inject F2 + `hello` through the QEMU
+monitor, and capture the framebuffer: all five characters reach the Terminal
+with zero faults. The on-screen Vintner menu-bar clock is still its own
+simulated `9:41 + ticks` value — the kernel publishes real time on COM1 and
+through `clock::wall_time()`, but making Vintner render it is a change inside
+that crate, which belongs to the desktop workstream. This section stops at
+the kernel boundary rather than quietly editing another workstream's files.
+
+No regressions: `check`, 34 linker checks, `c-demo`, `libc-demo`, and the
+clock/input host suites all pass. See README for the operating envelope.
+
+## XXXIX. In One Sentence
 
 **Kernels have never lacked mechanisms; they lack contracts.** This insight is Malus's starting point, but Malus does not intend to graft contracts onto someone else's tree—it establishes its own contracts, defines its own boundaries, and boots on its own.
 

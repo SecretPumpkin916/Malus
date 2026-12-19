@@ -13,7 +13,8 @@
 //! desktop paint itself into the linear framebuffer.  Vintner speaks only
 //! in `(x, y, colour)` — it knows nothing about physical addresses.
 
-use crate::{halt, println, vbe};
+use crate::{clock, clock_core, halt, println, vbe};
+use crate::input_core::{ByteQueue, Key, MouseDecoder, ScancodeDecoder};
 
 /// Vintner's logical canvas.  The real VBE mode is larger; we centre this
 /// canvas on screen so the exact same desktop the host preview renders
@@ -53,10 +54,11 @@ unsafe fn init_ps2_mouse() {
     }
 }
 
-/// Accumulates the 3-byte PS/2 mouse packet: [flags, dx, dy].
+/// Mouse position plus rising-edge click tracking.  Byte-to-packet framing
+/// and overflow resync live in `input_core::MouseDecoder` (host-tested);
+/// this struct only maps signed deltas onto the canvas.
 struct Mouse {
-    packet: [u8; 3],
-    idx: usize,
+    decoder: MouseDecoder,
     x: usize,
     y: usize,
     left_down: bool,
@@ -64,30 +66,23 @@ struct Mouse {
 
 impl Mouse {
     const fn new(x: usize, y: usize) -> Self {
-        Self { packet: [0; 3], idx: 0, x, y, left_down: false }
+        Self { decoder: MouseDecoder::new(), x, y, left_down: false }
     }
 
     /// Feed one aux byte.  Returns Some((left_click, x, y, moved)) when a
-    /// full packet is assembled.  dx/dy are signed two's-complement deltas.
+    /// full packet is assembled.
     fn feed(&mut self, byte: u8) -> Option<(bool, usize, usize, bool)> {
-        self.packet[self.idx] = byte;
-        self.idx += 1;
-        if self.idx < 3 {
-            return None;
-        }
-        self.idx = 0;
-        let flags = self.packet[0];
-        let left = flags & 0x01 != 0;
-        let dx = self.packet[1] as i8 as isize;
-        let dy = self.packet[2] as i8 as isize;
+        let packet = self.decoder.feed(byte)?;
         // PS/2 Y grows upward; Vintner's canvas grows downward.
-        let nx = (self.x as isize + dx).clamp(0, (CANVAS_W - 1) as isize) as usize;
-        let ny = (self.y as isize - dy).clamp(0, (CANVAS_H - 1) as isize) as usize;
+        let nx = (self.x as isize + packet.dx as isize)
+            .clamp(0, (CANVAS_W - 1) as isize) as usize;
+        let ny = (self.y as isize - packet.dy as isize)
+            .clamp(0, (CANVAS_H - 1) as isize) as usize;
         let moved = nx != self.x || ny != self.y;
         self.x = nx;
         self.y = ny;
-        let click = left && !self.left_down; // rising edge only
-        self.left_down = left;
+        let click = packet.left && !self.left_down; // rising edge only
+        self.left_down = packet.left;
         Some((click, nx, ny, moved))
     }
 }
@@ -115,54 +110,57 @@ unsafe fn draw_cursor(fb: &vbe::Framebuffer, ox: usize, oy: usize, cx: usize, cy
     }
 }
 
-/// Translate one PS/2 scancode (set 1, make code) into a Vintner event.
+/// Translate a decoded `input_core::Key` into a Vintner event.
 ///
-/// QEMU's default keyboard speaks scancode set 1.  We only handle make codes
-/// (bit 7 clear); break codes are ignored, so holding a key does not repeat.
-/// Unknown keys return None and simply repaint (cheap, keeps the loop simple).
-fn scancode_to_event(code: u8) -> Option<vintner::Event> {
+/// The scancode-to-key mapping (including E0 escapes and break codes) is
+/// host-tested in `input_core`.  This function only adapts the key to the
+/// desktop's vocabulary.  Enter is deliberately NOT folded into `Char`: it
+/// stays a distinct key so the shell can later treat it as "submit" rather
+/// than text — feeding `\n` as a character was the old bug.
+fn key_to_event(key: Key) -> Option<vintner::Event> {
     use vintner::{AppId, Event};
-    // Function keys: F1..F6 launch the six built-in apps.
-    let app = match code {
-        0x3B => Some(AppId::Finder),    // F1
-        0x3C => Some(AppId::Terminal),  // F2
-        0x3D => Some(AppId::Calculator),// F3
-        0x3E => Some(AppId::Monitor),   // F4
-        0x3F => Some(AppId::Settings),  // F5
-        0x40 => Some(AppId::About),     // F6
-        _ => None,
-    };
-    if let Some(app) = app {
-        return Some(Event::OpenApp(app));
+    match key {
+        Key::F(n) => {
+            let app = match n {
+                1 => AppId::Finder,
+                2 => AppId::Terminal,
+                3 => AppId::Calculator,
+                4 => AppId::Monitor,
+                5 => AppId::Settings,
+                6 => AppId::About,
+                _ => return None,
+            };
+            Some(Event::OpenApp(app))
+        }
+        Key::Escape => Some(Event::ToggleLaunchpad),
+        // Vintner's AppState uses 0x08 as erase; `\n` is the submit marker.
+        Key::Backspace => Some(Event::Key(0x08)),
+        Key::Enter => Some(Event::Key(b'\n')),
+        Key::Char(byte) => Some(Event::Key(byte)),
+        Key::ToggleLaunchpad => Some(Event::ToggleLaunchpad),
+        Key::Unknown(_) => None,
     }
-    if code == 0x01 {
-        return Some(Event::ToggleLaunchpad); // Esc
-    }
-    let byte = match code {
-        0x1E => b'a', 0x30 => b'b', 0x2E => b'c', 0x20 => b'd',
-        0x12 => b'e', 0x21 => b'f', 0x22 => b'g', 0x23 => b'h',
-        0x17 => b'i', 0x24 => b'j', 0x25 => b'k', 0x26 => b'l',
-        0x32 => b'm', 0x31 => b'n', 0x18 => b'o', 0x19 => b'p',
-        0x10 => b'q', 0x13 => b'r', 0x1F => b's', 0x14 => b't',
-        0x16 => b'u', 0x2F => b'v', 0x11 => b'w', 0x2D => b'x',
-        0x15 => b'y', 0x2C => b'z',
-        0x02..=0x0A => b'1' + code - 0x02,   // 1..9
-        0x0B => b'0',                        // 0
-        0x39 => b' ',        // space
-        0x1C => b'\n',       // enter
-        0x0E => 0x08,        // backspace (AppState treats 0x08 as erase)
-        _ => return None,
-    };
-    if byte == 0 {
-        return None;
-    }
-    Some(Event::Key(byte))
 }
 
 /// Boot an interactive Vintner session into the VBE framebuffer and drive it
-/// with a polled PS/2 keyboard loop.  Called from `rust_main` under the
+/// with a PIT-timed input loop.  Called from `rust_main` under the
 /// `vbe_desktop` feature only.
+///
+/// The old loop busy-polled the 8042 with `spin_loop` and repainted the whole
+/// framebuffer on every byte, so it cooked the CPU and dropped bytes during
+/// repaints.  Now a 100 Hz PIT heartbeat wakes `hlt`; each wake drains every
+/// pending PS/2 byte into a queue (no loss), decodes them, and repaints at
+/// most once per wake.
 pub fn run() -> ! {
+    // Interrupt-driven clock: install IDT, remap PIC, arm PIT channel 0, then
+    // repoint vector 0x20 at the desktop heartbeat stub (no scheduler here).
+    unsafe {
+        crate::idt::init();
+        crate::pic::init();
+        crate::pit::start();
+        crate::idt::install_desktop_timer();
+    }
+
     println!();
     println!("[vbe]  reading stage-1 framebuffer parameters...");
 
@@ -219,45 +217,107 @@ pub fn run() -> ! {
     });
     unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
 
-    // Polled PS/2 loop.  The 8042 status byte tells us whether the next byte
-    // on 0x60 came from the keyboard (bit5=0) or the mouse (bit5=1).  No IRQ,
-    // no PIC reprogramming; busy-poll with `pause` since there is no timer.
+    println!("[vbe]  pit heartbeat armed: {} Hz, jiffies live", clock_core::PIT_HZ);
+    let mut boot_clock = [0u8; 32];
+    let boot_clock_len = clock::wall_time().format(&mut boot_clock);
+    println!("[vbe]  wall clock: {}",
+        core::str::from_utf8(&boot_clock[..boot_clock_len]).unwrap_or("?"));
+
+    // Byte queues: the heartbeat ISR-style drain pushes raw bytes here; the
+    // decoders run in the main loop.  Separating them is what stops byte loss.
+    let mut kbd_q: ByteQueue<64> = ByteQueue::new();
+    let mut mouse_q: ByteQueue<64> = ByteQueue::new();
+    let mut kbd_dec = ScancodeDecoder::new();
+
+    let mut last_tick = clock::ticks();
+    let mut last_wall_log = 0u64;
+
+    // Interrupt-driven loop: `sti; hlt` parks the CPU until the next PIT
+    // tick.  Every wake we drain all pending bytes, decode, and repaint at
+    // most once.  No spin_loop, no full-frame repaint per byte.
     loop {
-        let status = unsafe { inb(PS2_STATUS) };
-        if status & 0x01 != 0 {
+        unsafe {
+            // sti then hlt: if a tick was pending, hlt returns immediately;
+            // either way we do exactly one input/refresh pass per wake.
+            core::arch::asm!("sti", "hlt", options(nostack));
+        }
+
+        let now = clock::ticks();
+
+        // Drain every pending 8042 byte.  bit5 of the status port tells
+        // keyboard (0) from mouse (1); we never decode while draining, so a
+        // repaint cannot make us miss the second byte of a mouse packet.
+        loop {
+            // Read status ONCE: bit5 (aux) and bit0 (data-ready) describe the
+            // same byte.  Reading DATA clears bit0, so aux must be captured
+            // before that read — otherwise the source is ambiguous.
+            let status = unsafe { inb(PS2_STATUS) };
+            if status & 0x01 == 0 {
+                break;
+            }
             let byte = unsafe { inb(PS2_DATA) };
             if status & 0x20 != 0 {
-                // --- mouse: accumulate a 3-byte motion packet ---
-                if let Some((click, mx, my, moved)) = mouse.feed(byte) {
-                    if moved {
-                        shell.hover(mx, my);
-                    }
-                    if click {
-                        shell.handle(vintner::Event::Click(mx, my));
-                    }
-                    if moved || click {
-                        shell.handle(vintner::Event::Tick);
-                        unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
-                        shell.paint(|x, y, colour| {
-                            let _ = unsafe { fb.put(x + ox, y + oy, colour) };
-                        });
-                        unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
-                    }
-                }
-            } else if byte & 0x80 == 0 {
-                // --- keyboard: make code only, ignore key-up ---
-                if let Some(ev) = scancode_to_event(byte) {
+                let _ = mouse_q.push(byte);
+            } else {
+                let _ = kbd_q.push(byte);
+            }
+        }
+
+        let mut dirty = false;
+
+        // Keyboard: decode queued bytes into shell events.
+        while let Some(byte) = kbd_q.pop() {
+            if let Some(key) = kbd_dec.feed(byte) {
+                if let Some(ev) = key_to_event(key) {
                     shell.handle(ev);
-                    shell.handle(vintner::Event::Tick);
-                    unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
-                    shell.paint(|x, y, colour| {
-                        let _ = unsafe { fb.put(x + ox, y + oy, colour) };
-                    });
-                    unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
+                    dirty = true;
                 }
             }
-        } else {
-            core::hint::spin_loop();
+        }
+
+        // Mouse: decode queued bytes into hover/click events.
+        while let Some(byte) = mouse_q.pop() {
+            if let Some((click, mx, my, moved)) = mouse.feed(byte) {
+                if moved {
+                    shell.hover(mx, my);
+                }
+                if click {
+                    shell.handle(vintner::Event::Click(mx, my));
+                }
+                if moved || click {
+                    dirty = true;
+                }
+            }
+        }
+
+        // Advance the desktop clock on real elapsed seconds.  Vintner treats
+        // one Tick as one simulated minute, so a wall-clock second maps to a
+        // minute on screen — an honest cadence given its fixed API.
+        if clock_core::elapsed(last_tick, now, clock_core::PIT_HZ) {
+            last_tick = now;
+            shell.handle(vintner::Event::Tick);
+            dirty = true;
+        }
+
+        // Log the real wall clock every 10 s so the serial line proves the
+        // RTC is live rather than a frozen simulation.
+        if clock_core::elapsed(last_wall_log, now, clock_core::PIT_HZ * 10) {
+            last_wall_log = now;
+            let wt = clock::wall_time();
+            let mut b = [0u8; 32];
+            let n = wt.format(&mut b);
+            println!("[clock] wall={} uptime={}s",
+                core::str::from_utf8(&b[..n]).unwrap_or("?"),
+                clock::uptime_secs());
+        }
+
+        // One repaint per wake, only when something changed.
+        if dirty {
+            unsafe { fb.fill(0, 0, info.width, info.height, 0x01); }
+            shell.paint(|x, y, colour| {
+                let _ = unsafe { fb.put(x + ox, y + oy, colour) };
+            });
+            unsafe { draw_cursor(&fb, ox, oy, mouse.x, mouse.y); }
         }
     }
 }

@@ -10,7 +10,10 @@
 const CHANNEL0: u16 = 0x40;
 const CONTROL: u16 = 0x43;
 
-const DIVIDER: u16 = 1193; // ≈100 Hz against the 1.193182 MHz reference
+// 1_193_182 Hz / 11932 ≈ 100 Hz.  The old value 1193 was off by 10x and
+// actually produced ~1000 Hz (verified with the local calc tool), which made
+// every jiffy-based clock run ten times too fast.
+const DIVIDER: u16 = 11932; // ≈100 Hz against the 1.193182 MHz reference
 
 #[inline(always)]
 unsafe fn outb(port: u16, value: u8) {

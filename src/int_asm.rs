@@ -412,3 +412,44 @@ user_exit_entry:
 "#,
     options(att_syntax),
 );
+
+// Desktop heartbeat stub.  The VBE desktop has no Runtime installed, so it
+// cannot use the scheduler's timer_entry (which switches actor stacks).  This
+// stub only advances the monotonic clock and acknowledges IRQ0, then iretqs
+// straight back to the interrupted ring-0 desktop loop.  CPL stays 0: the
+// CPU pushed RIP/CS/RFLAGS only, which iretq restores exactly.
+#[cfg(feature = "vbe_desktop")]
+core::arch::global_asm!(
+    r#"
+    .section .text, "ax"
+    .align 16
+
+    /* ---- desktop heartbeat: vector 0x20, ring 0, iretq return ----
+     * Only caller-saved GPRs are preserved (the Rust call obeys SysV ABI).
+     * `desktop_timer_tick` bumps the jiffy counter and sends EOI; no context
+     * switch, so the desktop's `hlt` wakes, polls input once, then parks. */
+    .global desktop_timer_entry
+desktop_timer_entry:
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    call desktop_timer_tick
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    iretq
+"#,
+    options(att_syntax),
+);

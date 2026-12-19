@@ -62,6 +62,8 @@ struct Pointer {
 
 unsafe extern "C" {
     fn timer_entry();
+    #[cfg(feature = "vbe_desktop")]
+    fn desktop_timer_entry();
     fn fault_entry();
     #[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo", feature = "pic_demo"))]
     fn user_timer_entry();
@@ -76,6 +78,15 @@ unsafe extern "C" {
 #[cfg(any(feature = "preempt_demo", feature = "lifecycle_demo", feature = "wait_demo", feature = "nice_demo", feature = "pi_demo", feature = "pic_demo"))]
 pub unsafe fn install_user_timer() {
     IDT[TIMER_VECTOR as usize] = Gate::new(user_timer_entry as usize as u64);
+}
+
+/// Point the timer vector at the desktop heartbeat stub.  Unlike the
+/// scheduler timer, this one does no context switch — the VBE desktop runs
+/// on the boot stack with no Runtime installed.  Called by `desktop::run()`
+/// after `pic::init()` and before `sti`.
+#[cfg(feature = "vbe_desktop")]
+pub unsafe fn install_desktop_timer() {
+    IDT[TIMER_VECTOR as usize] = Gate::new(desktop_timer_entry as usize as u64);
 }
 
 /// Install the ring-3 voluntary-exit gate at vector 0x80 with DPL 3, so a

@@ -60,6 +60,8 @@ mise run hybrid-test  # Fuse 4 kernel personalities + probe SMP topology
 | `src/vmm_core.rs` | Demand-paging policy: faults, swap, COW |
 | `src/storage_bridge.rs` | Dirty-sector tracking + snapshot/restore policy |
 | `src/vbe.rs` / `src/desktop.rs` | VBE linear framebuffer decode + Vintner desktop handoff |
+| `src/clock.rs` / `src/clock_core.rs` | RTC wall clock + PIT monotonic ticks (host-tested core) |
+| `src/input_core.rs` | PS/2 byte queue + scancode decoder (host-tested) |
 | `tests/` | Host-side kernel core integration tests |
 | `tools/` | Userspace contract inspection tool |
 
@@ -154,6 +156,8 @@ loader.
 **Real ELF programs**: `mise run hello` and `mise run sysinfo` boot a genuine ET_EXEC image in ring 3 via the ELF loader. Cross-section RIP-relative relocations resolved.
 
 **Graphical desktop (VBE, verified)**: the graphics stack lives outside the kernel — Cider (library) and Vintner (desktop app). The BIOS stage-1 sets VBE mode 0x105 (1024x768x8bpp linear) in real mode and publishes the framebuffer geometry at 0x5000; `vbe.rs` parses it and `desktop.rs` paints a Vintner shell into it. `mise run desktop-shot` boots the ISO and captures `desktop.ppm` — clean windows, no VGA plane stripes.
+
+**Interrupt-driven desktop clock + reliable input**: the desktop no longer busy-polls. `desktop.rs` installs the IDT, remaps the 8259, arms PIT channel 0 at a **correct 100 Hz** (divider 11932 — the old 1193 was 10× off and made every clock run at 1000 Hz), and repoints vector 0x20 at a dedicated ring-0 heartbeat stub that bumps a jiffy counter and sends EOI without touching the scheduler. The loop `sti; hlt`s and wakes once per tick. PS/2 bytes are drained into fixed SPSC queues by `input_core` (64-byte key + mouse rings), then decoded outside the drain — so a repaint can never overwrite the second byte of a mouse packet or lose a fast keypress; `ScancodeDecoder` handles E0 escapes and emits Enter as a distinct key rather than folding it into text. `clock.rs` reads CMOS/RTC (UTC) and applies a configurable UTC+8 civil offset; the serial line proves it live (`[clock] wall=2026-12-19 09:16:23 uptime=10s`) and `interactive_test.py` confirms F2 + `hello` reach the Terminal. 20 host tests (11 clock + 9 input) cover BCD decode, jiffy math, queue wraparound/overflow, E0 escapes, byte-loss and mouse resync. Known boundary: the on-screen Vintner menu-bar clock is still its own simulated `9:41 + ticks` value — making it read the kernel RTC is a Vintner-side change (that crate belongs to the desktop workstream).
 
 **Transitive priority inheritance (`pic-test`)**: `mise run pic-test` (`pic_demo` feature) extends one-hop PIP into a two-hop chain. `pic_core.rs` models a bounded hold/wait lock graph whose effective class is the transitive closure `max(declared, effective(waiters))`; a borrow travels H→M→L across locks, cycles are cut rather than recursed, and handoff goes to the highest *effective* waiter. L (Background, q1) holds lock A; M (Utility, q4) takes B then blocks on A; a kernel-injected virtual Interactive waiter H on B boosts M (hop 1), and M's wait on A carries Interactive a second hop to L (hop 2) — L's six critical rounds run `eff=3` with `q=16`, then unlock unwinds `self_eff=0`→`self_eff=1 restored=2` with H promoted. 0 faults; post-critical share returns to Utility:Background 4.0016:1. Virtual H needs no CR3 (two address spaces only). 10 new host tests (full suite 411); two locks, no priority ceiling, no SMP. See MALUS.md §XXXIII.
 

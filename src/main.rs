@@ -72,6 +72,12 @@ mod c_demo;
 mod pf;
 #[cfg(feature = "vbe_desktop")]
 mod desktop;
+// Host-testable cores: always declared so `rustc --test` can build them
+// standalone; the kernel-side glue below is desktop-only.
+mod clock_core;
+mod input_core;
+#[cfg(feature = "vbe_desktop")]
+mod clock;
 #[cfg(feature = "virtio_probe")]
 mod pci;
 #[cfg(feature = "virtio_probe")]
