@@ -209,6 +209,16 @@ fn desktop_metrics() -> vintner::Metrics {
     }
 }
 
+/// Real identity for Vintner's About panel, read straight from the kernel's
+/// `identity` constants.  The panel used to paint a hard-coded `0.28` that
+/// contradicted the `ver` command; now both come from the same source.
+fn desktop_info() -> vintner::SystemInfo {
+    let mut info = vintner::SystemInfo::default();
+    info.set_version(crate::identity::VERSION.as_bytes());
+    info.set_codename(crate::identity::CODENAME.as_bytes());
+    info
+}
+
 /// Real Terminal backend injected into Vintner.  Every response is read from
 /// live kernel state — VFS nodes, RTC, monotonic ticks — never a hard-coded
 /// string.  `None` means "not mine", letting Vintner's built-ins handle it.
@@ -327,6 +337,7 @@ pub fn run() -> ! {
     let mut shell = vintner::Shell::new();
     shell.set_command_handler(Some(desktop_command));
     shell.set_metrics_provider(Some(desktop_metrics));
+    shell.set_info_provider(Some(desktop_info));
     shell.boot();
     let mut ver_status = [0u8; 40];
     let ver_line = {
